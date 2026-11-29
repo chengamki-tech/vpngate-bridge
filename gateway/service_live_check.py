@@ -19,7 +19,7 @@ from gateway.stack_live_check import exit_ip, outbound_from_link
 from vpngate_bridge.fetcher import fetch
 from vpngate_bridge.panel import Panel, PanelError
 from vpngate_bridge.meter import CounterLedger
-from vpngate_bridge.service import parser, serve
+from vpngate_bridge.service import NoQualifiedExit, parser, serve
 
 
 BATCH_SIZE = 8
@@ -29,7 +29,9 @@ MAX_BATCHES_PER_COUNTRY = 3
 # eligibility failure: the probe and score in vpngate_bridge still decide
 # every candidate, and these batches change only which candidates are tried
 # first. Retrying a later batch must never relax a rejection.
-SCAN_FAILURES = ('no qualified VPNGate country available', 'no country passed activation checks')
+# Matched by type, not message text, so renaming a message cannot silently
+# turn a sampling failure into an aborted acceptance run.
+SCAN_FAILURES = (NoQualifiedExit,)
 
 
 def ordered_batches(grouped, batch_size=BATCH_SIZE, max_batches=MAX_BATCHES,
@@ -268,7 +270,7 @@ def main():
                 print('actual service passed: HTTPS subscriptions, both TLS clients, two clean generations, cumulative accounting and stable cached links', flush=True)
                 break
             except RuntimeError as exc:
-                if completed_rounds or str(exc) not in SCAN_FAILURES:
+                if completed_rounds or not isinstance(exc, SCAN_FAILURES):
                     raise
                 print(f'actual service: batch {batch_index + 1}/{len(batches)} for {country} had no qualified candidate under unchanged criteria; trying next batch', flush=True)
         else:

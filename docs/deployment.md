@@ -59,7 +59,8 @@ publicly. Every endpoint except `GET /health` requires
   measured latency/speed/hosting).
 - `POST /gateways {"country", "sources", "count"}` — build a gateway
   for a country (`sources`: `vpngate`, `socks5`, or `both`; `count`
-  defaults to 4). Candidates are picked and probed with the existing
+  defaults to 4, capped at `--max-exits-per-country`). A country holds at
+  most one VPNGate relay; further exits come from SOCKS5 sources. Candidates are picked and probed with the existing
   probe + score + blacklist; if none qualifies it answers 409
   `no_qualified_exit` and creates nothing — never an empty gateway.
 - `GET /gateways/{country}` / `DELETE /gateways/{country}` — inspect or
@@ -78,7 +79,9 @@ publicly. Every endpoint except `GET /health` requires
 
 ## Deployment templates
 
-The systemd unit assumes a checkout at `/opt/vpngate-bridge`, state at `/var/lib/vpngate-bridge`, and a dedicated `vgb-private` Docker network. Replace the example domain and TLS paths. Copy the environment example to `/etc/vpngate-bridge/panel.env`, fill its values, and restrict it to mode 0600. The unit must have a PATH containing docker, curl, ip and grpcurl.
+`scripts/install.sh` performs everything below on Debian/Ubuntu; see the README quick start. The systemd unit assumes a checkout at `/opt/vpngate-bridge`, state at `/var/lib/vpngate-bridge`, and reads two mode-0600 environment files: `/etc/vpngate-bridge/panel.env` (copy `deploy/panel.env.example`) and `/etc/vpngate-bridge/bridge.env` (copy `deploy/bridge.env.example`: hostname, certificate, key, Docker network and optional extra flags). Its `ExecStartPre` runs `python3 -m vpngate_bridge.doctor`, which reports missing images, networks, tools, TUN or certificate problems before discovery starts. The unit keeps `Restart=no` because a crashed epoch needs reconciliation, but `RestartForceExitStatus=75` retries startups that ended before anything was opened: no qualified exit yet, or the panel not reachable after 60 seconds of login attempts. The PATH must contain docker, curl, ip and grpcurl.
+
+`python3 -m vpngate_bridge.setup_panel` (with the panel environment loaded) creates the single disabled `vpngate-bridge` management inbound, refuses panels with enabled inbounds, and adds (`--add-client NAME --total-gb N --days N`) or lists (`--list`) clients. `python3 -m vpngate_bridge.links` prints `https://<hostname>/sub/...` for every client from `access.json` while the service is ready.
 
 `deploy/nginx.conf` serves only subscriptions on HTTPS port 443 and redirects port 80 to HTTPS. Replace its example domain and certificate paths and match its loopback upstream to `--subscription-port` (8080 by default). Request and error logging are disabled because subscription URLs contain credentials. Validate with `nginx -t` before reloading. The controller defaults to IPv4 public bridge listeners; VLESS/WS/TLS country ports need TCP, Hysteria2 ports need UDP. Keep the panel, subscription backend, stats endpoint and private SOCKS endpoints off public listeners.
 

@@ -16,6 +16,20 @@ The gateway pool and Linux service remain experimental. A TCP router publisher m
 
 VPNGate servers are operated by volunteers. Its [logging policy](https://www.vpngate.net/en/about_abuse.aspx) describes connection and destination metadata logging. Subscription content contains client credentials: base64 is not encryption.
 
+## Quick start (one host)
+
+On a fresh Debian/Ubuntu VPS with TUN enabled and a DNS name pointing at it:
+
+```sh
+git clone https://github.com/chengamki-tech/vpngate-bridge.git
+cd vpngate-bridge
+sudo bash scripts/install.sh --domain bridge.example.com --email you@example.com
+```
+
+The installer sets up Docker, builds both images, starts a loopback-only 3x-ui panel holding client records, gets a Let's Encrypt certificate, configures nginx for HTTPS subscriptions, creates a first client (`user1`) and starts the `vpngate-bridge` systemd service. Useful options: `--countries US,JP`, `--max-countries 4`, `--cert/--key` for an existing certificate, `--panel-url/--panel-user/--panel-pass` for an existing bridge-only panel. Re-running it keeps credentials and state.
+
+Afterwards use `vgb`: `vgb status`, `vgb logs`, `vgb links` (subscription URLs, secret), `vgb add-user NAME [GB] [DAYS]`, `vgb users`, `vgb doctor`. The first scan probes relays one by one and can take 10–30 minutes; when no relay qualifies the service exits with code 75 and systemd retries every five minutes. Country ports 20000–60000 need TCP (VLESS) and UDP (Hysteria2). A Chinese walkthrough is in [docs/quickstart.zh-CN.md](docs/quickstart.zh-CN.md).
+
 ## Evaluation scan
 
 Requires Linux, local Docker with `/dev/net/tun`, curl, Python 3.9+, and a dedicated Docker bridge network. Docker access is privileged. Build `docker build -f gateway/Dockerfile -t vpngate-gateway .`, create a network such as `docker network create vgb-private`, then run:

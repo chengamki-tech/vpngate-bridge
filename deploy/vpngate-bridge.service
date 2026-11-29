@@ -8,13 +8,22 @@ Wants=network-online.target
 Type=simple
 User=root
 WorkingDirectory=/opt/vpngate-bridge
+# panel.env: PANEL_URL, PANEL_USERNAME, PANEL_PASSWORD (mode 0600).
+# bridge.env: VGB_HOSTNAME, VGB_CERTIFICATE, VGB_KEY, VGB_NETWORK and
+# optional VGB_EXTRA_ARGS such as "--countries US,JP --max-countries 4".
 EnvironmentFile=/etc/vpngate-bridge/panel.env
+EnvironmentFile=/etc/vpngate-bridge/bridge.env
 StateDirectory=vpngate-bridge
 StateDirectoryMode=0700
 UMask=0077
-ExecStart=/usr/bin/python3 -m vpngate_bridge.service --state-dir /var/lib/vpngate-bridge --network vgb-private --hostname bridge.example.com --certificate /etc/vpngate-bridge/tls/fullchain.pem --key /etc/vpngate-bridge/tls/privkey.pem
-# Restart recovery and final drained accounting are not implemented yet.
+ExecStartPre=/usr/bin/python3 -m vpngate_bridge.doctor --skip panel --network ${VGB_NETWORK} --hostname ${VGB_HOSTNAME} --certificate ${VGB_CERTIFICATE} --key ${VGB_KEY} --state-dir /var/lib/vpngate-bridge
+ExecStart=/usr/bin/python3 -m vpngate_bridge.service --state-dir /var/lib/vpngate-bridge --network ${VGB_NETWORK} --hostname ${VGB_HOSTNAME} --certificate ${VGB_CERTIFICATE} --key ${VGB_KEY} $VGB_EXTRA_ARGS
+# A crashed bridge epoch needs reconciliation, so failures are not
+# restarted blindly. Exit 75 means startup found no qualified exit (or the
+# panel was not up) before anything was opened: retrying is safe.
 Restart=no
+RestartForceExitStatus=75
+RestartSec=300
 TimeoutStopSec=300
 KillMode=mixed
 

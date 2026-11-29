@@ -1,0 +1,65 @@
+#!/usr/bin/env bash
+# Day-to-day helper for an installed vpngate-bridge (see scripts/install.sh).
+set -euo pipefail
+
+PREFIX="/opt/vpngate-bridge"
+CONF="/etc/vpngate-bridge"
+STATE="/var/lib/vpngate-bridge"
+
+usage() {
+  cat <<'USAGE'
+Usage: vgb COMMAND
+
+  status                  service state and active exits
+  logs                    follow the service log
+  links                   client subscription URLs (secret)
+  users                   list clients with usage and expiry
+  add-user NAME [GB] [DAYS]  add a client (quota GiB / validity days, 0 = unlimited)
+  doctor                  preflight checks
+  start | stop | restart  control the service
+USAGE
+}
+
+[ "$(id -u)" -eq 0 ] || { echo "vgb: run as root" >&2; exit 1; }
+
+load_env() {
+  set -a
+  # shellcheck disable=SC1091
+  . "$CONF/panel.env"
+  # shellcheck disable=SC1091
+  . "$CONF/bridge.env"
+  set +a
+  cd "$PREFIX"
+}
+
+case "${1:-}" in
+  status)
+    systemctl --no-pager status vpngate-bridge | head -n 5 || true
+    if [ -f "$STATE/routes.json" ]; then
+      python3 - "$STATE/routes.json" <<'PY'
+import json, sys
+countries = json.load(open(sys.argv[1])).get('countries', {})
+print(f'{len(countries)} VPNGate country route(s):')
+for code, route in sorted(countries.items()):
+    print(f"  {code}  exit {route.get('exit_ip', '?')}")
+PY
+    fi
+    [ -f "$STATE/access.json" ] && echo "subscriptions: ready (vgb links)" || echo "subscriptions: not ready yet"
+    ;;
+  logs) journalctl -u vpngate-bridge -f -n 100 ;;
+  links) load_env; python3 -m vpngate_bridge.links --state-dir "$STATE" ;;
+  users) load_env; python3 -m vpngate_bridge.setup_panel --wait 5 --list ;;
+  add-user)
+    [ -n "${2:-}" ] || { usage >&2; exit 2; }
+    load_env
+    python3 -m vpngate_bridge.setup_panel --wait 5 --add-client "$2" --total-gb "${3:-0}" --days "${4:-0}"
+    ;;
+  doctor)
+    load_env
+    python3 -m vpngate_bridge.doctor --network "$VGB_NETWORK" --hostname "$VGB_HOSTNAME" \
+      --certificate "$VGB_CERTIFICATE" --key "$VGB_KEY" --state-dir "$STATE"
+    ;;
+  start|stop|restart) systemctl "$1" vpngate-bridge ;;
+  -h|--help|help|"") usage ;;
+  *) usage >&2; exit 2 ;;
+esac

@@ -11,7 +11,6 @@ Creating a gateway reuses the existing probe + score + blacklist
 accepts a raw IP as an exit, so probing can never be bypassed. When no
 candidate qualifies, POST /gateways answers 409 and creates nothing.
 """
-import hashlib
 import hmac
 import json
 import logging
@@ -23,7 +22,7 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import unquote
+from urllib.parse import unquote, urlsplit
 
 from .fetcher import fetch
 from .probe import ClassificationError, ProbeError
@@ -129,7 +128,11 @@ class GatewayManager:
         self.fetcher = fetch if fetcher is None else fetcher
         self.socks5_loader = socks5_loader
         self.subscription_provider = subscription_provider
+        # _lock serialises mutating operations (they probe and can take
+        # minutes); _state guards the bookkeeping dicts only briefly, so
+        # GET requests are answered while a scan or activation is running.
         self._lock = threading.RLock()
+        self._state = threading.RLock()
         self._intents = {}
         self._measurements = {}
         self._disabled = {}
@@ -252,7 +255,7 @@ class GatewayManager:
                 except _ActivationFailed:
                     return None
                 if route is not None:
-                    self._measurements[slot_exit_id] = measurement
+                    self._remember(slot_exit_id, measurement)
                     return route
             return None
         ranked = self._scan_vpngate(country, blocked, exclude_ips)
@@ -262,20 +265,27 @@ class GatewayManager:
             except _ActivationFailed:
                 return None
             if route is not None:
-                self._measurements[slot_exit_id] = measurement
+                self._remember(slot_exit_id, measurement)
                 return route
         return None
+
+    def _remember(self, exit_id, measurement):
+        with self._state:
+            self._measurements[exit_id] = measurement
+
+    def default_count(self):
+        return min(DEFAULT_EXITS_PER_COUNTRY, self.pool.max_exits_per_country)
 
     # -- endpoints ------------------------------------------------------
 
     def list_gateways(self):
-        with self._lock:
+        with self._state:
             return {'gateways': [self._gateway_json(country)
                                  for country in self._gateway_countries()]}
 
     def get_gateway(self, country):
         country = _normalize_country(country)
-        with self._lock:
+        with self._state:
             if country not in self._gateway_countries():
                 raise ApiError(404, 'gateway_not_found', {'country': country})
             return self._gateway_json(country)
@@ -303,21 +313,27 @@ class GatewayManager:
             for _, kind, candidate, measurement in ranked:
                 if len(activated) >= count:
                     break
+                # A VPNGate gateway occupies the country's single relay slot
+                # (exit id == country): a second one would replace the first
+                # and tear down a gateway that already qualified.
+                if kind == 'vpngate' and any(route.kind == 'vpngate' for route in activated):
+                    continue
                 try:
                     route = self._try_activate(candidate, kind, blocked)
                 except _ActivationFailed:
                     limit_hit = True
                     break
                 if route is not None:
-                    self._measurements[route.exit_id] = measurement
+                    self._remember(route.exit_id, measurement)
                     activated.append(route)
             if not activated:
                 if limit_hit:
                     raise ApiError(409, 'exit_limit_reached', {'country': country})
                 raise ApiError(409, 'no_qualified_exit', {'country': country})
-            self._intents[country] = {'sources': sorted(sources),
-                                      'target_count': count}
-            return self._gateway_json(country)
+            with self._state:
+                self._intents[country] = {'sources': sorted(sources),
+                                          'target_count': count}
+                return self._gateway_json(country)
 
     def delete_gateway(self, country):
         country = _normalize_country(country)
@@ -331,11 +347,13 @@ class GatewayManager:
             for exit_id in sorted(routes):
                 if self.pool.remove(exit_id):
                     removed.append(exit_id)
+                    with self._state:
+                        self._measurements.pop(exit_id, None)
+            with self._state:
+                for exit_id in disabled:
+                    del self._disabled[exit_id]
                     self._measurements.pop(exit_id, None)
-            for exit_id in disabled:
-                del self._disabled[exit_id]
-                self._measurements.pop(exit_id, None)
-            self._intents.pop(country, None)
+                self._intents.pop(country, None)
             return {'country': country, 'removed': removed}
 
     def swap_exit(self, country, exit_id):
@@ -382,14 +400,15 @@ class GatewayManager:
                             raise ApiError(409, 'exit_limit_reached',
                                            {'country': country}) from exc
                         if route is not None:
-                            self._measurements[exit_id] = record.get('measurement')
+                            self._remember(exit_id, record.get('measurement'))
                 if route is None:
                     route = self._activate_standby(country, exit_id, record['kind'],
                                                    record['route'].region, blocked)
                 if route is None:
                     raise ApiError(409, 'no_qualified_exit',
                                    {'country': country, 'exitId': exit_id})
-                del self._disabled[exit_id]
+                with self._state:
+                    del self._disabled[exit_id]
                 return self._exit_json(route, 'active')
             route = routes.get(exit_id)
             if route is None or route.country != country:
@@ -400,9 +419,10 @@ class GatewayManager:
                 raise ApiError(404, 'exit_not_found',
                                {'country': country, 'exitId': exit_id})
             self.pool.remove(exit_id)
-            self._disabled[exit_id] = {'route': route,
-                                       'measurement': self._measurements.get(exit_id),
-                                       'country': country, 'kind': route.kind}
+            with self._state:
+                self._disabled[exit_id] = {'route': route,
+                                           'measurement': self._measurements.get(exit_id),
+                                           'country': country, 'kind': route.kind}
             return self._exit_json(route, 'disabled')
 
     def subscription_content(self):
@@ -469,6 +489,7 @@ def gateway_api_server(port, token, manager):
             return body
 
         def _dispatch(self):
+            self.path = urlsplit(self.path).path
             if self.path == '/health':
                 return 200, {'status': 'ok'}
             if not self._authorized():
@@ -499,7 +520,7 @@ def gateway_api_server(port, token, manager):
                     raise ApiError(400, 'invalid_country')
                 return 201, manager.create_gateway(
                     body['country'], body.get('sources', 'both'),
-                    body.get('count', DEFAULT_EXITS_PER_COUNTRY))
+                    body.get('count', manager.default_count()))
             if self.path == '/subscription' and self.command == 'GET':
                 return 200, manager.subscription_content()
             return 404, {'error': 'not_found'}

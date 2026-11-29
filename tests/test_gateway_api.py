@@ -151,6 +151,59 @@ class GatewayApiTests(unittest.TestCase):
         self.assertEqual(body['exits'][0]['exitId'], 'US')
         self.assertEqual(body['exits'][0]['kind'], 'vpngate')
 
+    def test_create_keeps_the_first_vpngate_gateway_when_count_exceeds_one(self):
+        base = self.start_server()
+        second = Candidate('9.9.9.9', 'US', 1, 1, 'x')
+        ranked = [(self.candidates[0], Measurement('US', 'US', '8.8.4.4', False,
+                                                   (100.0,) * 3, 2000000, 1)),
+                  (second, Measurement('US', 'US', '1.1.1.1', False,
+                                       (100.0,) * 3, 1000000, 1))]
+        with patch('vpngate_bridge.gateway_api.scan_ranked', return_value=ranked), \
+                patch('vpngate_bridge.gateway_api.scan_socks5', return_value=[]), \
+                patch('vpngate_bridge.pool.probe', return_value=ranked[0][1]) as probed:
+            status, body = self.request(base, '/gateways', 'POST',
+                                        {'country': 'US', 'sources': 'vpngate', 'count': 3})
+        self.assertEqual(status, 201)
+        self.assertEqual([exit['exitId'] for exit in body['exits']], ['US'])
+        self.assertEqual(self.pool.routes()['US'].server_ip, '8.8.8.8')
+        self.assertEqual(probed.call_count, 1)
+        self.assertEqual(self.gateways.closed, [])
+
+    def test_default_count_respects_the_per_country_limit(self):
+        self.pool.max_exits_per_country = 2
+        base = self.start_server()
+        ranked = [(self.exits[0], measurement('8.8.4.4'))]
+        with patch('vpngate_bridge.gateway_api.scan_ranked', return_value=[]), \
+                patch('vpngate_bridge.gateway_api.scan_socks5', return_value=ranked), \
+                patch('vpngate_bridge.pool.probe', return_value=measurement('8.8.4.4')):
+            status, body = self.request(base, '/gateways', 'POST', {'country': 'US'})
+        self.assertEqual(status, 201)
+        self.assertEqual(body['targetCount'], 2)
+
+    def test_reads_are_not_blocked_by_a_running_scan(self):
+        base = self.start_server()
+        started, release = threading.Event(), threading.Event()
+
+        def slow_scan(*args, **kwargs):
+            started.set()
+            release.wait(10)
+            return []
+
+        result = {}
+        with patch('vpngate_bridge.gateway_api.scan_ranked', return_value=[]), \
+                patch('vpngate_bridge.gateway_api.scan_socks5', side_effect=slow_scan):
+            worker = threading.Thread(target=lambda: result.update(create=self.request(
+                base, '/gateways', 'POST', {'country': 'US', 'sources': 'socks5', 'count': 1})))
+            worker.start()
+            self.assertTrue(started.wait(5))
+            try:
+                status, body = self.request(base, '/gateways?fresh=1')
+                self.assertEqual((status, body), (200, {'gateways': []}))
+            finally:
+                release.set()
+                worker.join(10)
+        self.assertEqual(result['create'][0], 409)
+
     def test_create_uses_the_real_socks5_scan_path(self):
         base = self.start_server()
         with patch('vpngate_bridge.scanner.probe',

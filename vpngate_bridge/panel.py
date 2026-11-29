@@ -157,3 +157,50 @@ class Panel:
         except (KeyError, ValueError, TypeError, AttributeError):
             raise PanelError('invalid client list') from None
         return result
+
+    # -- provisioning (used by setup_panel; the service only reads) ---------
+
+    def inbounds(self):
+        if not self._logged_in:
+            raise PanelError('panel login required')
+        rows = self._request('panel/api/inbounds/list').get('obj')
+        if rows is None:
+            return []
+        if not isinstance(rows, list):
+            raise PanelError('invalid inbound list')
+        try:
+            return [{'id': int(row['id']), 'remark': str(row.get('remark', '')),
+                     'enable': row['enable'] is True, 'port': int(row['port'])}
+                    for row in rows]
+        except (KeyError, ValueError, TypeError, AttributeError):
+            raise PanelError('invalid inbound list') from None
+
+    def add_management_inbound(self, remark, port):
+        """Create a disabled VLESS inbound that only holds client records."""
+        if not self._logged_in:
+            raise PanelError('panel login required')
+        if type(port) is not int or not 1 <= port <= 65535:
+            raise ValueError('invalid inbound port')
+        row = self._request('panel/api/inbounds/add', {
+            'enable': False, 'remark': remark, 'port': port, 'protocol': 'vless',
+            'settings': {'clients': [], 'decryption': 'none'},
+            'streamSettings': {'network': 'tcp', 'security': 'none'},
+        }).get('obj')
+        try:
+            return int(row['id'])
+        except (KeyError, ValueError, TypeError):
+            raise PanelError('invalid inbound response') from None
+
+    def add_client(self, email, inbound_id, *, total_bytes=0, expiry_ms=0):
+        if not self._logged_in:
+            raise PanelError('panel login required')
+        if (not isinstance(email, str) or not email or len(email) > 128
+                or any(ord(ch) < 33 or ord(ch) > 126 for ch in email)):
+            raise ValueError('client name must be 1-128 printable ASCII characters without spaces')
+        if type(total_bytes) is not int or total_bytes < 0 or type(expiry_ms) is not int or expiry_ms < 0:
+            raise ValueError('invalid client quota or expiry')
+        identifier = str(uuid.uuid4())
+        self._request('panel/api/clients/add', {'client': {
+            'id': identifier, 'email': email, 'subId': uuid.uuid4().hex[:16], 'enable': True,
+            'totalGB': total_bytes, 'expiryTime': expiry_ms}, 'inboundIds': [inbound_id]})
+        return identifier

@@ -40,6 +40,31 @@ from .subscription import subscription, subscription_hostname, tag_exit_id
 from .subscription_http import client_token, subscription_server
 
 
+# EX_TEMPFAIL: no exit qualified yet. Nothing was opened or accounted, so
+# a supervisor may retry discovery later (systemd RestartForceExitStatus).
+EXIT_NO_QUALIFIED_EXIT = 75
+
+
+class StartupUnavailable(RuntimeError):
+    """A dependency was not ready before any bridge epoch was opened."""
+
+
+class NoQualifiedExit(StartupUnavailable):
+    """Startup discovery found no usable exit; no bridge epoch was opened."""
+
+
+def _login(panel, attempts=30, delay=2):
+    # After a reboot the bundled panel container may still be starting.
+    for attempt in range(attempts):
+        try:
+            panel.login(two_factor_code=os.environ.get('PANEL_2FA_CODE') or None)
+            return
+        except PanelError as exc:
+            if attempt == attempts - 1:
+                raise StartupUnavailable(f'panel login failed: {exc}') from None
+            time.sleep(delay)
+
+
 def parser():
     command = argparse.ArgumentParser(description='Run the experimental VPNGate bridge service on Linux')
     command.add_argument('--state-dir', required=True, type=Path)
@@ -135,7 +160,7 @@ def serve(args, stop_event):
         if bind is None:
             raise ValueError('Docker network has no IPv4 gateway')
         panel = Panel(os.environ['PANEL_URL'], os.environ['PANEL_USERNAME'], os.environ['PANEL_PASSWORD'])
-        panel.login(two_factor_code=os.environ.get('PANEL_2FA_CODE'))
+        _login(panel)
         ledger = CounterLedger(args.state_dir / 'meter.sqlite3')
         proto = Path(__file__).resolve().parent.parent / 'bridge' / 'stats.proto'
         recover_bridges(panel, ledger, args.state_dir, proto)
@@ -169,7 +194,7 @@ def serve(args, stop_event):
         if stop_event.is_set():
             return
         if not ranked and not socks5_ranked:
-            raise RuntimeError('no qualified exit available')
+            raise NoQualifiedExit('no qualified exit available')
         with ExitStack() as resources:
             router = GatewayRouter(bind, args.state_dir / 'routes.json')
             resources.callback(router.close)
@@ -209,7 +234,7 @@ def serve(args, stop_event):
             if stop_event.is_set():
                 return
             if not pool.routes():
-                raise RuntimeError('no exit passed activation checks')
+                raise NoQualifiedExit('no exit passed activation checks')
             current, current_lock = {}, threading.RLock()
 
             def bridge_exits():
@@ -337,6 +362,9 @@ def main(argv=None):
     except Exception as exc:
         if isinstance(exc, InterruptedError) and stop.is_set():
             return 0
+        if isinstance(exc, StartupUnavailable):
+            logging.error('service stopped (%s); discovery may be retried later', exc)
+            return EXIT_NO_QUALIFIED_EXIT
         # Underlying exceptions can embed panel credentials or subscription URLs.
         detail = str(exc) if isinstance(exc, (AccessRevoked, GatewayError, MeterError, PanelError)) else type(exc).__name__
         logging.error('service stopped (%s); no runtime restart attempted', detail)

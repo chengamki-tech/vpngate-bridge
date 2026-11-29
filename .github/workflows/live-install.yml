@@ -1,0 +1,36 @@
+name: live installer
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  install:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo mkdir -p /dev/net && if [ ! -c /dev/net/tun ]; then sudo mknod /dev/net/tun c 10 200; fi
+      - name: Run the one-shot installer
+        run: sudo bash scripts/install.sh --domain bridge.test --self-signed --countries JP --max-countries 1 --no-firewall
+      - name: Installed helper works
+        run: |
+          sudo vgb doctor
+          sudo vgb users | grep -q '^user1'
+          sudo vgb add-user ci-second 1 1
+          sudo vgb users | grep -q '^ci-second'
+      - name: Wait for subscriptions (depends on live VPNGate volunteers)
+        continue-on-error: true
+        run: |
+          for _ in $(seq 1 150); do
+            if sudo vgb links > links.txt 2>/dev/null; then break; fi
+            state="$(systemctl is-active vpngate-bridge || true)"
+            echo "service: $state"
+            sleep 10
+          done
+          sudo vgb links > links.txt
+          url="$(head -n1 links.txt | cut -f2)"
+          curl -fsS -k --resolve bridge.test:443:127.0.0.1 "$url" | base64 -d | grep -c '://'
+      - if: always()
+        run: sudo vgb status || true
+      - if: always()
+        run: sudo journalctl -u vpngate-bridge --no-pager -n 200 | sed -E 's#/sub/[A-Za-z0-9_-]+#/sub/<redacted>#g' || true

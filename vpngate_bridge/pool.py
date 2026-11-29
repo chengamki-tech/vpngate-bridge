@@ -52,14 +52,28 @@ class GatewayPool:
         self.max_countries, self.publish = max_countries, publish
         self.max_exits, self.max_exits_per_country = max_exits, max_exits_per_country
         self._direct = DirectGateway()
+        # Readers (management API, healer) use an immutable route snapshot
+        # swapped on every change, so they never wait behind a slow
+        # activation probe that holds the pool lock.
         self._active = {}
         self._closed = False
         self._close_error = None
         self._lock = threading.RLock()
 
+    @property
+    def _active(self):
+        return self._entries
+
+    @_active.setter
+    def _active(self, value):
+        self._entries = value
+        self._commit()
+
     def routes(self):
-        with self._lock:
-            return {exit_id: route for exit_id, (route, _) in self._active.items()}
+        return dict(self._snapshot)
+
+    def _commit(self):
+        self._snapshot = {exit_id: route for exit_id, (route, _) in self._active.items()}
 
     def _publish_vpngate(self, proposed):
         # The router only relays disposable OpenVPN gateways; SOCKS5 exits
@@ -149,6 +163,7 @@ class GatewayPool:
                 raise
             previous = self._active.get(exit_id)
             self._active[exit_id] = (route, context)
+            self._commit()
             if previous:
                 previous[1].__exit__(None, None, None)
             return route
@@ -164,6 +179,7 @@ class GatewayPool:
             del proposed[exit_id]
             self._publish_vpngate(proposed)
             del self._active[exit_id]
+            self._commit()
             previous[1].__exit__(None, None, None)
             return True
 
@@ -178,6 +194,7 @@ class GatewayPool:
             self._closed = True
             contexts = [context for _, context in self._active.values()]
             self._active.clear()
+            self._commit()
             for context in contexts:
                 try:
                     context.__exit__(None, None, None)
