@@ -59,6 +59,25 @@ def ordered_batches(grouped, batch_size=BATCH_SIZE, max_batches=MAX_BATCHES,
     return batches
 
 
+def _udp_diagnostics(route):
+    """Isolate the failing UDP hop; prints no credentials or subscription data."""
+    try:
+        direct = udp_exit_ip(route['socks_port'], host=route['socks_host'])
+        print(f'diagnostic: UDP through the private gateway router endpoint works (exit {direct})', flush=True)
+    except Exception as exc:  # noqa: BLE001
+        print(f'diagnostic: UDP through the private gateway router endpoint fails too: {exc}', flush=True)
+    names = subprocess.run(['docker', 'ps', '--filter', 'label=org.vpngate-bridge.probe', '--format', '{{.Names}}'],
+                           capture_output=True, text=True).stdout.split()
+    for name in names:
+        for command in (['iptables', '-L', '-v', '-n'], ['ss', '-uanp']):
+            result = subprocess.run(['docker', 'exec', name, *command], capture_output=True, text=True)
+            print(f'diagnostic {name} {command[0]}:\n{result.stdout}{result.stderr}', flush=True)
+        logs = subprocess.run(['docker', 'logs', '--tail', '40', name], capture_output=True, text=True)
+        print(f'diagnostic {name} logs:\n' + '\n'.join(
+            line for line in (logs.stdout + logs.stderr).splitlines() if 'sockd' in line or 'udp' in line.lower()),
+            flush=True)
+
+
 def main():
     logging.basicConfig(level=logging.INFO, format='%(levelname)s: %(message)s')
     panel = Panel(os.environ['PANEL_URL'], 'vgb-ci', 'vgb-ci-password')
@@ -193,7 +212,11 @@ def main():
                                 if actual != route['exit_ip'] or actual == direct:
                                     raise RuntimeError('service client did not use the selected VPNGate exit')
                                 print(f'actual service: protocol {index + 1} imported and exit matched', flush=True)
-                                udp_actual = udp_exit_ip(port)
+                                try:
+                                    udp_actual = udp_exit_ip(port)
+                                except Exception:
+                                    _udp_diagnostics(route)
+                                    raise
                                 if udp_actual != route['exit_ip']:
                                     raise RuntimeError('UDP destination traffic did not use the selected VPNGate exit')
                                 print(f'actual service: protocol {index + 1} UDP (STUN) exit matched', flush=True)

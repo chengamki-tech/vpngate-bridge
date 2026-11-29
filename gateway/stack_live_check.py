@@ -58,10 +58,10 @@ def udp_exit_ip(port, host='127.0.0.1', stun=('stun.l.google.com', 19302)):
         relay = ('127.0.0.1' if relay_host == '0.0.0.0' else relay_host, struct.unpack('!H', reply[8:10])[0])
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
             udp.settimeout(5)
-            name = stun[0].encode()
+            target = socket.gethostbyname(stun[0])
             transaction = os.urandom(12)
             request = struct.pack('!HHI', 1, 0, 0x2112A442) + transaction
-            header = b'\x00\x00\x00\x03' + bytes([len(name)]) + name + struct.pack('!H', stun[1])
+            header = b'\x00\x00\x00\x01' + socket.inet_aton(target) + struct.pack('!H', stun[1])
             for _ in range(3):
                 udp.sendto(header + request, relay)
                 try:
