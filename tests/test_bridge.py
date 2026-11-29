@@ -1,6 +1,10 @@
 import unittest
 from dataclasses import replace
-from vpngate_bridge.bridge import Client, Country, build_config
+from vpngate_bridge.bridge import Client, Country, Exit, build_config
+
+
+def socks_exit(exit_id='us-wa-tukwila-01', host='proxy.example.com'):
+    return Exit(exit_id, 'US', 'US-WA-Tukwila-01', host, 1080, 20000, 20001, 'user', 'pass')
 
 
 class BridgeTests(unittest.TestCase):
@@ -28,3 +32,37 @@ class BridgeTests(unittest.TestCase):
         user = Client('alice', 'bf000d23-0752-40b4-affe-68f7707a9661', 'long-random-password')
         with self.assertRaises(ValueError):
             build_config([Country('JP', '172.18.0.3', 1080, 10085, 20001)], [user], '/cert', '/key')
+
+    def test_socks5_exits_share_a_country_with_per_exit_tags_and_credentials(self):
+        user = Client('alice', 'bf000d23-0752-40b4-affe-68f7707a9661', 'long-random-password')
+        exits = [socks_exit(), replace(socks_exit('us-or-portland-01', '8.8.4.4'), vless_port=20002, hy2_port=20003)]
+        config = build_config(exits, [user], '/cert.pem', '/key.pem')
+        self.assertEqual(len(config['inbounds']), 4)
+        self.assertEqual(config['route']['rules'][0],
+                         {'inbound': ['vless-us-wa-tukwila-01', 'hy2-us-wa-tukwila-01'],
+                          'outbound': 'socks-us-wa-tukwila-01'})
+        self.assertEqual(config['outbounds'][0]['server'], 'proxy.example.com')
+        self.assertEqual(config['outbounds'][0]['username'], 'user')
+        self.assertEqual(config['outbounds'][0]['password'], 'pass')
+        self.assertEqual(config['outbounds'][1]['server'], '8.8.4.4')
+        self.assertEqual(config['outbounds'][1]['username'], 'user')
+        self.assertEqual(config['outbounds'][1]['password'], 'pass')
+        # A VPNGate country and a SOCKS5 exit can share the bridge config.
+        mixed = build_config([Country('JP', '172.18.0.3', 1080, 20000, 20001),
+                              replace(socks_exit('us-wa-tukwila-01', 'proxy.example.com'),
+                                      vless_port=20002, hy2_port=20003)],
+                             [user], '/cert.pem', '/key.pem')
+        self.assertEqual([row['tag'] for row in mixed['inbounds']],
+                         ['vless-JP', 'hy2-JP', 'vless-us-wa-tukwila-01', 'hy2-us-wa-tukwila-01'])
+        self.assertNotIn('username', mixed['outbounds'][0])
+
+    def test_socks5_rejects_private_host_missing_password_and_duplicate_exit(self):
+        user = Client('alice', 'bf000d23-0752-40b4-affe-68f7707a9661', 'long-random-password')
+        for bad in ([replace(socks_exit(), socks_host='10.0.0.1')],
+                    [replace(socks_exit(), socks_host='bad host')],
+                    [replace(socks_exit(), socks_pass='')],
+                    [socks_exit(), socks_exit()],
+                    [replace(socks_exit(), exit_id='USA')],
+                    [replace(socks_exit(), country='USA')]):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                build_config(bad, [user], '/cert.pem', '/key.pem')

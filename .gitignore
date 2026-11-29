@@ -2,3 +2,4 @@ __pycache__/
 *.py[cod]
 .env
 state/
+socks5-exits.json

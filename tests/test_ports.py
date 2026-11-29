@@ -16,6 +16,19 @@ class PortRegistryTests(unittest.TestCase):
             with self.assertRaises(ValueError): registry.assign('../')
             with self.assertRaises(ValueError): PortRegistry(path, 20000, 20010, {20001}).assign('JP')
 
+    def test_exit_slugs_share_the_registry_with_country_codes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'state.sqlite'
+            registry = PortRegistry(path, 20000, 20010, set())
+            slug = registry.assign('us-wa-tukwila-01')
+            self.assertEqual(registry.assign('us-wa-tukwila-01'), slug)
+            self.assertEqual(registry.assign('us-wa-tukwila-02'), (slug[0] + 2, slug[1] + 2))
+            self.assertEqual(registry.assign('JP'), (slug[0] + 4, slug[1] + 4))
+            with self.assertRaises(ValueError):
+                registry.assign('USA')
+            with self.assertRaises(ValueError):
+                registry.assign('us--wa')
+
     def test_concurrent_assignments_do_not_collide_and_exhaustion_fails(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / 'state.sqlite'

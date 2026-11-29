@@ -20,6 +20,7 @@ from vpngate_bridge.panel import PanelClient
 from vpngate_bridge.selection import Measurement
 from vpngate_bridge.probe import ProbeError
 from vpngate_bridge.service import parser, serve
+from vpngate_bridge.socks5 import SocksExit
 
 
 class ServiceTests(unittest.TestCase):
@@ -51,7 +52,8 @@ class ServiceTests(unittest.TestCase):
         self.scan = self.stack.enter_context(patch('vpngate_bridge.service.scan_ranked', return_value=[(self.candidate, self.measurement)]))
         self.stack.enter_context(patch('vpngate_bridge.pool.probe', return_value=self.measurement))
         self.runtime = self.stack.enter_context(patch('vpngate_bridge.service.open_bridge', side_effect=self.bridge_context))
-        self.healer = self.stack.enter_context(patch('vpngate_bridge.service.Healer')).return_value
+        self.healer_cls = self.stack.enter_context(patch('vpngate_bridge.service.Healer'))
+        self.healer = self.healer_cls.return_value
         self.healer.run.side_effect = lambda stop: stop.wait()
         self.controller = Mock()
         self.controller.tick.return_value = [self.client]
@@ -144,6 +146,51 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(self.runtime.call_count, 2)
         self.assertEqual(self.sources[0], self.sources[1])
         self.assertFalse((self.state / 'access.json').exists())
+
+    def test_socks5_exits_activate_alongside_vpngate_with_location_labels(self):
+        config_path = self.root / 'socks5-exits.json'
+        config_path.write_text(json.dumps([{'id': 'us-wa-tukwila-01', 'country': 'US', 'region': 'Washington',
+                                            'city': 'Tukwila',
+                                            'proxy_url': 'socks5h://user:pass@proxy.example.com:1080',
+                                            'hint_exit_ip': '1.0.0.1'}]))
+        os.chmod(config_path, 0o600)
+        self.args = parser().parse_args(['--state-dir', str(self.state), '--network', 'vgb-private',
+                                        '--hostname', 'bridge.test', '--certificate', str(self.root / 'cert.pem'),
+                                        '--key', str(self.root / 'key.pem'), '--subscription-port', '0',
+                                        '--socks5-exits', str(config_path)])
+        us_measurement = Measurement('US', 'US', '1.0.0.1', False, (100,)*3, 100, 0)
+        socks_exit = SocksExit('us-wa-tukwila-01', 'US', 'Washington', 'Tukwila', 'proxy.example.com', 1080,
+                               'user', 'pass', '1.0.0.1')
+        stop = threading.Event()
+        content = []
+        owner = threading.current_thread()
+        def tick():
+            access = self.state / 'access.json'
+            if threading.current_thread() is owner and access.exists():
+                state = json.loads(access.read_text())
+                url = 'http://' + state['listen'] + state['subscriptions']['alice']
+                opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                with opener.open(url, timeout=3) as response:
+                    content.append(base64.b64decode(response.read()).decode())
+                stop.set()
+            return [self.client]
+        self.controller.tick.side_effect = tick
+        with patch('vpngate_bridge.service.scan_socks5', return_value=[(socks_exit, us_measurement)]), \
+                patch('vpngate_bridge.pool.probe', side_effect=[self.measurement, us_measurement]):
+            serve(self.args, stop)
+        self.assertIn('US-WA-Tukwila-01-VLESS', content[0])
+        self.assertIn('US-WA-Tukwila-01-Hysteria2', content[0])
+        self.assertIn('#JP-VLESS', content[0])
+        loader = self.healer_cls.call_args.kwargs['socks5_loader']
+        self.assertEqual([exit.exit_id for exit in loader()], ['us-wa-tukwila-01'])
+
+    def test_exit_limits_are_validated_before_startup(self):
+        for flag, value in (('--max-exits', '0'), ('--max-exits-per-country', '0'), ('--max-countries', '0')):
+            args = parser().parse_args(['--state-dir', str(self.state), '--network', 'vgb-private',
+                                        '--hostname', 'bridge.test', '--certificate', str(self.root / 'cert.pem'),
+                                        '--key', str(self.root / 'key.pem'), flag, value])
+            with self.subTest(flag=flag), self.assertRaisesRegex(ValueError, 'exit limits|country limit'):
+                serve(args, threading.Event())
 
     def test_countries_filter_limits_scan_to_requested_countries(self):
         self.args = parser().parse_args(['--state-dir', str(self.state), '--network', 'vgb-private',

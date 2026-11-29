@@ -3,8 +3,10 @@ import ipaddress
 import threading
 from dataclasses import dataclass
 
+from .docker_gateway import DirectGateway
 from .probe import probe
 from .selection import score
+from .socks5 import SocksExit, is_exit_id, is_hostname, label_from_slug
 
 
 @dataclass(frozen=True)
@@ -16,14 +18,40 @@ class ActiveRoute:
     socks_port: int
     vless_port: int
     hy2_port: int
+    exit_id: str = None
+    kind: str = 'vpngate'
+    region: str = ''
+    city: str = ''
+    label: str = None
+    socks_user: str = None
+    socks_pass: str = None
+
+    def __post_init__(self):
+        exit_id = self.exit_id if self.exit_id is not None else self.country
+        if not is_exit_id(exit_id):
+            raise ValueError('invalid exit id')
+        object.__setattr__(self, 'exit_id', exit_id)
+        object.__setattr__(self, 'label', self.label if self.label is not None else label_from_slug(exit_id))
+        if self.kind not in ('vpngate', 'socks5'):
+            raise ValueError('invalid route kind')
 
 
 class GatewayPool:
-    def __init__(self, gateways, ports, api_key, max_countries, publish):
+    def __init__(self, gateways, ports, api_key, max_countries, publish, *, max_exits=None, max_exits_per_country=None):
         if type(max_countries) is not int or max_countries < 1:
             raise ValueError('max_countries must be positive')
+        if max_exits is None:
+            max_exits = max_countries
+        if max_exits_per_country is None:
+            max_exits_per_country = max_exits
+        if type(max_exits) is not int or max_exits < 1:
+            raise ValueError('max_exits must be positive')
+        if type(max_exits_per_country) is not int or max_exits_per_country < 1:
+            raise ValueError('max_exits_per_country must be positive')
         self.gateways, self.ports, self.api_key = gateways, ports, api_key
         self.max_countries, self.publish = max_countries, publish
+        self.max_exits, self.max_exits_per_country = max_exits, max_exits_per_country
+        self._direct = DirectGateway()
         self._active = {}
         self._closed = False
         self._close_error = None
@@ -31,59 +59,111 @@ class GatewayPool:
 
     def routes(self):
         with self._lock:
-            return {code: route for code, (route, _) in self._active.items()}
+            return {exit_id: route for exit_id, (route, _) in self._active.items()}
 
-    def replace(self, candidate, blocked, *, expected_absent=False):
+    def _publish_vpngate(self, proposed):
+        # The router only relays disposable OpenVPN gateways; SOCKS5 exits
+        # reach sing-box directly, so they never enter its manifest.
+        self.publish({exit_id: route for exit_id, route in proposed.items() if route.kind == 'vpngate'})
+
+    def replace(self, candidate, blocked, *, expected_absent=False, exit_id=None):
         with self._lock:
             if self._closed:
                 raise RuntimeError("gateway pool is closed")
-            code = candidate.country
-            if expected_absent and code in self._active:
-                raise ValueError('country was concurrently activated')
-            if code not in self._active and len(self._active) >= self.max_countries:
-                raise ValueError('country limit reached')
+            socks5 = isinstance(candidate, SocksExit)
+            if socks5:
+                exit_id = exit_id or candidate.exit_id
+                if not is_exit_id(exit_id):
+                    raise ValueError('invalid exit id')
+                country = candidate.country
+                if not candidate.username or not candidate.password:
+                    raise ValueError('SOCKS5 exit requires credentials')
+                try:
+                    host_ip = ipaddress.ip_address(candidate.proxy_host)
+                except ValueError:
+                    if not is_hostname(candidate.proxy_host):
+                        raise ValueError('invalid SOCKS5 proxy host')
+                else:
+                    if not host_ip.is_global:
+                        raise ValueError('SOCKS5 proxy host must be a public address or hostname')
+            else:
+                exit_id, country = candidate.country, candidate.country
+            if expected_absent and exit_id in self._active:
+                raise ValueError('exit was concurrently activated')
+            is_new = exit_id not in self._active
+            if is_new:
+                if len(self._active) >= self.max_exits:
+                    raise ValueError('exit limit reached')
+                if sum(1 for route, _ in self._active.values() if route.country == country) >= self.max_exits_per_country:
+                    raise ValueError('per-country exit limit reached')
+                if not socks5 and len({route.country for route, _ in self._active.values()}) >= self.max_countries:
+                    raise ValueError('country limit reached')
             networks = tuple(ipaddress.ip_network(net) for net in blocked)
-            relay = ipaddress.ip_address(candidate.ip)
-            if not relay.is_global or any(relay in net for net in networks):
-                raise ValueError('relay is not eligible')
-            vless_port, hy2_port = self.ports.assign(code)
-            context = self.gateways.open(candidate)
+            if socks5:
+                relay = None
+            else:
+                relay = ipaddress.ip_address(candidate.ip)
+                if not relay.is_global or any(relay in net for net in networks):
+                    raise ValueError('relay is not eligible')
+            vless_port, hy2_port = self.ports.assign(exit_id)
+            context = self._direct.open(candidate) if socks5 else self.gateways.open(candidate)
             endpoint = context.__enter__()
             try:
-                measurement = probe(candidate, endpoint, self.api_key)
+                if socks5:
+                    measurement = probe(country, 0, endpoint, self.api_key,
+                                        proxy_auth=(candidate.username, candidate.password))
+                else:
+                    measurement = probe(candidate.country, candidate.uptime_ms, endpoint, self.api_key)
                 exit_ip = ipaddress.ip_address(measurement.exit_ip)
-                if (measurement.expected_country != code or measurement.country != code or score(measurement) is None
+                if (measurement.expected_country != country or measurement.country != country or score(measurement) is None
                         or any(exit_ip in net for net in networks)
-                        or any(route.exit_ip == str(exit_ip) for other, (route, _) in self._active.items() if other != code)):
+                        or any(route.exit_ip == str(exit_ip) for other, (route, _) in self._active.items() if other != exit_id)):
                     raise ValueError('gateway did not pass activation checks')
                 host, port = endpoint.rsplit(':', 1)
-                ip = ipaddress.ip_address(host)
-                if ip.version != 4 or not ip.is_private or ip.is_loopback or ip.is_link_local or not 1 <= int(port) <= 65535:
-                    raise ValueError('invalid gateway endpoint')
-                route = ActiveRoute(code, str(relay), str(exit_ip), str(ip), int(port), vless_port, hy2_port)
+                if socks5:
+                    try:
+                        ip = ipaddress.ip_address(host)
+                    except ValueError:
+                        if not is_hostname(host):
+                            raise ValueError('invalid SOCKS5 endpoint')
+                        server_ip = ''
+                    else:
+                        if not ip.is_global:
+                            raise ValueError('invalid SOCKS5 endpoint')
+                        server_ip = str(ip)
+                    if not 1 <= int(port) <= 65535:
+                        raise ValueError('invalid SOCKS5 endpoint')
+                    route = ActiveRoute(country, server_ip, str(exit_ip), host, int(port), vless_port, hy2_port,
+                                        exit_id=exit_id, kind='socks5', region=candidate.region, city=candidate.city,
+                                        socks_user=candidate.username, socks_pass=candidate.password)
+                else:
+                    ip = ipaddress.ip_address(host)
+                    if ip.version != 4 or not ip.is_private or ip.is_loopback or ip.is_link_local or not 1 <= int(port) <= 65535:
+                        raise ValueError('invalid gateway endpoint')
+                    route = ActiveRoute(country, str(relay), str(exit_ip), str(ip), int(port), vless_port, hy2_port)
                 proposed = self.routes()
-                proposed[code] = route
-                self.publish(proposed)
+                proposed[exit_id] = route
+                self._publish_vpngate(proposed)
             except BaseException as exc:
                 context.__exit__(type(exc), exc, exc.__traceback__)
                 raise
-            previous = self._active.get(code)
-            self._active[code] = (route, context)
+            previous = self._active.get(exit_id)
+            self._active[exit_id] = (route, context)
             if previous:
                 previous[1].__exit__(None, None, None)
             return route
 
-    def remove(self, country, *, expected=None):
+    def remove(self, exit_id, *, expected=None):
         with self._lock:
-            previous = self._active.get(country)
+            previous = self._active.get(exit_id)
             if previous is None:
                 return False
             if expected is not None and previous[0] != expected:
-                raise ValueError('country route changed during health check')
+                raise ValueError('exit route changed during health check')
             proposed = self.routes()
-            del proposed[country]
-            self.publish(proposed)
-            del self._active[country]
+            del proposed[exit_id]
+            self._publish_vpngate(proposed)
+            del self._active[exit_id]
             previous[1].__exit__(None, None, None)
             return True
 

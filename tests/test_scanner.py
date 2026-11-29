@@ -7,8 +7,13 @@ from pathlib import Path
 from unittest.mock import patch
 from vpngate_bridge.fetcher import Candidate
 from vpngate_bridge.probe import ClassificationError, ProbeError
-from vpngate_bridge.scanner import filter_countries, scan, scan_ranked
+from vpngate_bridge.scanner import filter_countries, scan, scan_ranked, scan_socks5
 from vpngate_bridge.selection import Blacklist, Measurement
+from vpngate_bridge.socks5 import SocksExit
+
+
+def socks_exit(exit_id='us-wa-tukwila-01', host='proxy.example.com', hint='8.8.4.4'):
+    return SocksExit(exit_id, 'US', 'Washington', 'Tukwila', host, 1080, 'user', 'pass', hint)
 
 
 class Gateway:
@@ -78,7 +83,35 @@ class ScannerTests(unittest.TestCase):
         with patch('vpngate_bridge.scanner.probe', side_effect=[result, replace(result, hosting=True)]):
             self.assertEqual(scan({'JP': candidates}, Gateway(), None, (), 1), {})
 
-    def test_metadata_outage_and_docker_failure_do_not_blacklist_a_relay(self):
+    def test_socks5_exits_probe_with_zero_uptime_and_auth(self):
+        exits = [socks_exit(), socks_exit('us-or-portland-01', 'proxy2.example.com', '1.0.0.1')]
+        results = [Measurement('US', 'US', '8.8.4.4', False, (900,)*3, 1, 0),
+                   Measurement('US', 'US', '1.0.0.1', False, (100,)*3, 100_000_000, 0)]
+        with patch('vpngate_bridge.scanner.probe', side_effect=results) as probe:
+            ranked = scan_socks5(exits, 'key', ())
+        self.assertEqual([exit.exit_id for exit, _ in ranked], ['us-or-portland-01', 'us-wa-tukwila-01'])
+        for call, exit in zip(probe.call_args_list, exits):
+            self.assertEqual(call.args, (exit.country, 0, f'{exit.proxy_host}:1080', 'key'))
+            self.assertEqual(call.kwargs, {'proxy_auth': ('user', 'pass')})
+        self.assertEqual([result.uptime_ms for _, result in ranked], [0, 0])
+
+    def test_socks5_hint_subnet_blocks_and_excludes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            blacklist = Blacklist(Path(directory) / 'blacklist.sqlite')
+            exits = [socks_exit(), socks_exit('us-wa-tukwila-02', 'proxy2.example.com', '8.8.4.9')]
+            with patch('vpngate_bridge.scanner.probe', side_effect=ProbeError('unreachable')) as probe:
+                self.assertEqual(scan_socks5(exits, None, (), blacklist=blacklist, now=100), [])
+                self.assertEqual(probe.call_count, 1)
+                self.assertEqual(blacklist.active(100), ['8.8.4.0/24'])
+            with patch('vpngate_bridge.scanner.probe', side_effect=ClassificationError('rate limited')):
+                self.assertEqual(scan_socks5([socks_exit('us-ca-sf-01', 'proxy3.example.com', '9.9.9.9')],
+                                             None, (), blacklist=blacklist, now=100), [])
+            self.assertEqual(blacklist.active(100), ['8.8.4.0/24'])
+            result = Measurement('US', 'US', '1.0.0.1', False, (100,)*3, 100, 0)
+            with patch('vpngate_bridge.scanner.probe', return_value=result):
+                self.assertEqual(scan_socks5([socks_exit(hint='1.0.0.1')], None, (), exclude_exits=('1.0.0.1',)), [])
+                ranked = scan_socks5([socks_exit(hint='1.0.0.1')], None, ('1.0.0.0/24',))
+                self.assertEqual(ranked, [])
         from vpngate_bridge.docker_gateway import GatewayError
         with tempfile.TemporaryDirectory() as directory:
             blacklist = Blacklist(Path(directory) / 'blacklist.sqlite')

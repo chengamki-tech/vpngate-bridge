@@ -52,14 +52,14 @@ def main():
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGINT, stop)
     try:
-        deadline = time.monotonic() + 10
+        deadline = time.monotonic() + 30
         while time.monotonic() < deadline and vpn.poll() is None:
             route = subprocess.run(['ip', '-4', 'route', 'get', '1.1.1.1'], capture_output=True, text=True)
             if route.returncode == 0 and 'dev tun0' in route.stdout.split(' src ')[0]:
                 break
             time.sleep(.1)
         else:
-            raise RuntimeError('VPN tunnel did not become ready within 10 seconds')
+            raise RuntimeError('VPN tunnel did not become ready within 30 seconds')
         socks = subprocess.Popen(['sockd', '-f', '/etc/sockd.conf'])
         while vpn.poll() is None and socks.poll() is None:
             time.sleep(.5)

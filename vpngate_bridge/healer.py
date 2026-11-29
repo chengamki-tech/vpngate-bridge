@@ -1,4 +1,4 @@
-"""Detect consecutive gateway failures and retry same-country replacement."""
+"""Detect consecutive gateway failures and retry same-exit replacement."""
 import ipaddress
 import logging
 import sqlite3
@@ -7,12 +7,20 @@ import time
 
 from .fetcher import fetch
 from .probe import ClassificationError, ProbeError, _curl
-from .scanner import scan
+from .scanner import scan, scan_socks5
+
+DAY = 86400
+WEEK = 7 * DAY
+COOLDOWN = 1800
 
 
 def check_route(route):
     try:
-        body = _curl(f'{route.socks_host}:{route.socks_port}', 'https://api.ipify.org/', '-', '\n%{time_total}')
+        proxy_auth = None
+        if getattr(route, 'kind', 'vpngate') == 'socks5':
+            proxy_auth = (route.socks_user, route.socks_pass)
+        body = _curl(f'{route.socks_host}:{route.socks_port}', 'https://api.ipify.org/', '-', '\n%{time_total}',
+                     proxy_auth=proxy_auth)
         address, elapsed = body.splitlines()
         duration = float(elapsed)
         return str(ipaddress.ip_address(address)) == route.exit_ip and 0 <= duration <= 10
@@ -21,35 +29,119 @@ def check_route(route):
 
 
 class Healer:
-    def __init__(self, pool, blacklist, state_path, *, fetcher=fetch, check=check_route):
+    def __init__(self, pool, blacklist, state_path, *, fetcher=fetch, check=check_route, socks5_loader=None):
         self.pool, self.blacklist, self.state_path = pool, blacklist, state_path
         self.fetcher, self.check = fetcher, check
+        self.socks5_loader = socks5_loader
         self._lock = threading.Lock()
         self._stop_event = None
         with sqlite3.connect(self.state_path) as db:
-            db.execute('CREATE TABLE IF NOT EXISTS health (country TEXT PRIMARY KEY, server TEXT NOT NULL, exit_ip TEXT NOT NULL, failures INTEGER NOT NULL, pending INTEGER NOT NULL)')
+            db.execute('CREATE TABLE IF NOT EXISTS health (exit_id TEXT PRIMARY KEY, server TEXT NOT NULL, '
+                       'exit_ip TEXT NOT NULL, failures INTEGER NOT NULL, pending INTEGER NOT NULL, '
+                       'strikes INTEGER NOT NULL DEFAULT 0, strike_since INTEGER NOT NULL DEFAULT 0, '
+                       'replaced_at INTEGER NOT NULL DEFAULT 0)')
+            columns = [row[1] for row in db.execute('PRAGMA table_info(health)')]
+            if 'country' in columns and 'exit_id' not in columns:
+                # Pre-multi-exit state: one row per country code, which is also the exit id.
+                db.execute('ALTER TABLE health RENAME COLUMN country TO exit_id')
+                columns = [row[1] for row in db.execute('PRAGMA table_info(health)')]
+            for column in ('strikes', 'strike_since', 'replaced_at'):
+                if column not in columns:
+                    db.execute(f'ALTER TABLE health ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0')
 
     def _observe(self, route, healthy):
         with sqlite3.connect(self.state_path) as db:
             db.execute('BEGIN IMMEDIATE')
-            row = db.execute('SELECT server, exit_ip, failures, pending FROM health WHERE country = ?', (route.country,)).fetchone()
+            row = db.execute('SELECT server, exit_ip, failures, pending, strikes, strike_since, replaced_at '
+                             'FROM health WHERE exit_id = ?', (route.exit_id,)).fetchone()
             if row is None or row[:2] != (route.server_ip, route.exit_ip):
                 failures, pending = 0, 0
             else:
-                failures, pending = row[2:]
+                failures, pending = row[2:4]
+            # Strikes survive route changes under the same slot; only a
+            # healthy replacement cycle clears failures, never strikes.
+            strikes, strike_since, replaced_at = row[4:] if row is not None else (0, 0, 0)
             if not pending:
                 failures = 0 if healthy else failures + 1
                 pending = int(failures >= 2)
-            db.execute('INSERT OR REPLACE INTO health VALUES (?, ?, ?, ?, ?)',
-                       (route.country, route.server_ip, route.exit_ip, failures, pending))
+            db.execute('INSERT OR REPLACE INTO health VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+                       (route.exit_id, route.server_ip, route.exit_ip, failures, pending,
+                        strikes, strike_since, replaced_at))
 
     def _pending(self):
         with sqlite3.connect(self.state_path) as db:
-            return db.execute('SELECT country, server, exit_ip FROM health WHERE pending = 1 ORDER BY country').fetchall()
+            return db.execute('SELECT exit_id, server, exit_ip FROM health WHERE pending = 1 ORDER BY exit_id').fetchall()
 
-    def _reset(self, route):
+    def _reset(self, route, now=None):
+        if now is None:
+            now = time.time()
         with sqlite3.connect(self.state_path) as db:
-            db.execute('INSERT OR REPLACE INTO health VALUES (?, ?, ?, 0, 0)', (route.country, route.server_ip, route.exit_ip))
+            row = db.execute('SELECT strikes, strike_since FROM health WHERE exit_id = ?', (route.exit_id,)).fetchone()
+            strikes, strike_since = row if row is not None else (0, 0)
+            db.execute('INSERT OR REPLACE INTO health VALUES (?, ?, ?, 0, 0, ?, ?, ?)',
+                       (route.exit_id, route.server_ip, route.exit_ip, strikes, strike_since, int(now)))
+
+    def _note_death(self, exit_id, now):
+        """Count this death against the rolling 24h strike window; return the blacklist TTL."""
+        with sqlite3.connect(self.state_path) as db:
+            db.execute('BEGIN IMMEDIATE')
+            row = db.execute('SELECT strikes, strike_since FROM health WHERE exit_id = ?', (exit_id,)).fetchone()
+            strikes, strike_since = row if row is not None else (0, 0)
+            if strike_since == 0 or now - strike_since >= DAY:
+                strikes, strike_since = 1, int(now)
+            else:
+                strikes += 1
+            db.execute('UPDATE health SET strikes = ?, strike_since = ? WHERE exit_id = ?',
+                       (strikes, strike_since, exit_id))
+        return WEEK if strikes >= 3 else DAY
+
+    def _cooling_down(self, exit_id, now):
+        with sqlite3.connect(self.state_path) as db:
+            row = db.execute('SELECT replaced_at FROM health WHERE exit_id = ?', (exit_id,)).fetchone()
+        # replaced_at 0 means the slot was never replaced; it is not cooling down.
+        return row is not None and row[0] != 0 and 0 <= now - row[0] < COOLDOWN
+
+    def _blacklist_ip(self, address, reason, now, ttl=DAY):
+        try:
+            ip = ipaddress.ip_address(address)
+        except ValueError:
+            return
+        if not ip.is_global:
+            return
+        self.blacklist.add(address, reason, now, ttl=ttl)
+
+    @staticmethod
+    def _country_of(exit_id):
+        return exit_id if len(exit_id) == 2 else exit_id.split('-', 1)[0].upper()
+
+    def _replace_socks5(self, exit_id, country, dead, blocked, other_exits, now):
+        if self.socks5_loader is None:
+            logging.warning('no SOCKS5 loader configured; exit %s stays down', exit_id)
+            return
+        try:
+            exits = [exit for exit in self.socks5_loader()
+                     if exit.country == country and exit.exit_id != exit_id]
+        except Exception:
+            logging.exception('SOCKS5 exit reload failed for %s', exit_id)
+            return
+        ranked = scan_socks5(exits, self.pool.api_key, blocked, exclude_exits=other_exits,
+                             blacklist=self.blacklist, now=now, stop_event=self._stop_event)
+        if self._stop_event is not None and self._stop_event.is_set():
+            return
+        # Prefer a standby in the same region as the dead exit, then best score.
+        if dead is not None:
+            ranked.sort(key=lambda item: (item[0].region != dead.region,))
+        for exit, _ in ranked:
+            try:
+                route = self.pool.replace(exit, blocked, expected_absent=True, exit_id=exit_id)
+                self._reset(route, now)
+                return
+            except ProbeError as exc:
+                if not isinstance(exc, ClassificationError):
+                    self._blacklist_ip(exit.hint_exit_ip, 'replacement activation failed', now)
+            except ValueError:
+                continue
+        logging.warning('no SOCKS5 standby qualified for exit %s', exit_id)
 
     def tick(self, *, now=None):
         if now is None:
@@ -61,18 +153,28 @@ class Healer:
                     return
                 self._observe(route, healthy)
             candidates = None
-            for country, server, exit_ip in self._pending():
-                current = self.pool.routes().get(country)
+            for exit_id, server, exit_ip in self._pending():
+                current = self.pool.routes().get(exit_id)
+                if self._cooling_down(exit_id, now):
+                    continue
                 if current is not None:
                     if (current.server_ip, current.exit_ip) != (server, exit_ip):
                         continue
-                    self.blacklist.add(server, 'gateway failed twice', now)
-                    self.blacklist.add(exit_ip, 'gateway failed twice', now)
-                    self.pool.remove(country, expected=current)
-                if candidates is None:
-                    candidates = self.fetcher()
+                    ttl = self._note_death(exit_id, now)
+                    self._blacklist_ip(server, 'gateway failed twice', now, ttl)
+                    self._blacklist_ip(exit_ip, 'gateway failed twice', now, ttl)
+                    self.pool.remove(exit_id, expected=current)
+                if self._stop_event is not None and self._stop_event.is_set():
+                    return
                 blocked = self.blacklist.active(now)
                 other_exits = [route.exit_ip for route in self.pool.routes().values()]
+                country = self._country_of(exit_id)
+                socks5 = (getattr(current, 'kind', 'vpngate') == 'socks5') if current is not None else len(exit_id) != 2
+                if socks5:
+                    self._replace_socks5(exit_id, country, current, blocked, other_exits, now)
+                    continue
+                if candidates is None:
+                    candidates = self.fetcher()
                 selected = scan({country: candidates.get(country, [])}, self.pool.gateways, self.pool.api_key,
                                 blocked, 1, exclude_exits=other_exits, blacklist=self.blacklist, now=now,
                                 stop_event=self._stop_event)
@@ -82,7 +184,7 @@ class Healer:
                     candidate, _ = selected[country]
                     try:
                         route = self.pool.replace(candidate, blocked, expected_absent=True)
-                        self._reset(route)
+                        self._reset(route, now)
                     except ProbeError as exc:
                         if not isinstance(exc, ClassificationError):
                             self.blacklist.add(candidate.ip, 'replacement activation failed', now)

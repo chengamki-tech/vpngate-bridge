@@ -18,6 +18,7 @@ import uuid
 from contextlib import ExitStack
 from pathlib import Path
 
+from .bridge import Exit
 from .docker_gateway import DockerGateway, GatewayError, _docker
 from .fetcher import fetch
 from .healer import Healer
@@ -29,9 +30,10 @@ from .probe import ClassificationError, ProbeError
 from .coordinator import AccessRevoked
 from .router import GatewayRouter
 from .runtime import open_bridge, recover_bridges
-from .scanner import filter_countries, scan_ranked
-from .selection import Blacklist
-from .subscription import subscription, subscription_hostname
+from .scanner import filter_countries, scan_ranked, scan_socks5
+from .selection import Blacklist, score
+from .socks5 import load_exits
+from .subscription import subscription, subscription_hostname, tag_exit_id
 from .subscription_http import client_token, subscription_server
 
 
@@ -48,6 +50,10 @@ def parser():
     command.add_argument('--first-port', default=20000, type=int)
     command.add_argument('--last-port', default=60000, type=int)
     command.add_argument('--max-countries', default=8, type=int)
+    command.add_argument('--max-exits', default=10, type=int)
+    command.add_argument('--max-exits-per-country', default=8, type=int)
+    command.add_argument('--socks5-exits', default=None, type=Path,
+                         help='0600 JSON file of static SOCKS5 exits, e.g. /etc/vpngate-bridge/socks5-exits.json')
     command.add_argument('--countries', default=None,
                          help='comma-separated country codes to scan, e.g. US; unset scans every country')
     command.add_argument('--cpus', default=.5, type=float)
@@ -90,8 +96,9 @@ def serve(args, stop_event):
     if sys.platform != 'linux':
         raise RuntimeError('the service requires a Linux host with local Docker')
     if (not 0 <= args.subscription_port <= 65535 or not 1 <= args.stats_port <= 65535
-            or args.subscription_port == args.stats_port or args.max_countries < 1):
-        raise ValueError('invalid listener ports or country limit')
+            or args.subscription_port == args.stats_port or args.max_countries < 1
+            or args.max_exits < 1 or args.max_exits_per_country < 1):
+        raise ValueError('invalid listener ports or exit limits')
     args.state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     if args.state_dir.is_symlink() or stat.S_IMODE(args.state_dir.stat().st_mode) & 0o077:
         raise ValueError('state directory must be private (mode 0700) and not a symlink')
@@ -137,32 +144,73 @@ def serve(args, stop_event):
                              blacklist=blacklist, stop_event=stop_event)
         if stop_event.is_set():
             return
-        if not ranked:
-            raise RuntimeError('no qualified VPNGate country available')
+        # Static SOCKS5 exits are re-read from their config file on every
+        # healer replacement, so a config edit takes effect without a restart.
+        allowed_countries = {code.strip().upper() for code in args.countries.split(',') if code.strip()} if args.countries else None
+
+        def load_socks5_exits():
+            exits = load_exits(args.socks5_exits)
+            if allowed_countries is not None:
+                exits = [exit for exit in exits if exit.country in allowed_countries]
+            return exits
+
+        socks5_exits = load_socks5_exits() if args.socks5_exits is not None else []
+        socks5_ranked = scan_socks5(socks5_exits, os.environ.get('IPAPI_IS_KEY'), blacklist.active(time.time()),
+                                    blacklist=blacklist, stop_event=stop_event) if socks5_exits else []
+        if stop_event.is_set():
+            return
+        if not ranked and not socks5_ranked:
+            raise RuntimeError('no qualified exit available')
         with ExitStack() as resources:
             router = GatewayRouter(bind, args.state_dir / 'routes.json')
             resources.callback(router.close)
-            pool = GatewayPool(gateways, registry, os.environ.get('IPAPI_IS_KEY'), args.max_countries, router.publish)
+            pool = GatewayPool(gateways, registry, os.environ.get('IPAPI_IS_KEY'), args.max_countries, router.publish,
+                               max_exits=args.max_exits, max_exits_per_country=args.max_exits_per_country)
             resources.callback(pool.close)
-            for candidate, measurement in ranked:
+            # Both sources compete on the same score; the best exits win
+            # regardless of kind, up to the total and per-country caps.
+            merged = sorted([(candidate, measurement, 'vpngate') for candidate, measurement in ranked] +
+                            [(exit, measurement, 'socks5') for exit, measurement in socks5_ranked],
+                            key=lambda item: -score(item[1]))
+            for candidate, measurement, kind in merged:
                 if stop_event.is_set():
                     return
                 active = pool.routes()
-                if len(active) >= args.max_countries:
+                if len(active) >= args.max_exits:
                     break
-                if candidate.country in active or measurement.exit_ip in {route.exit_ip for route in active.values()}:
+                if measurement.exit_ip in {route.exit_ip for route in active.values()}:
                     continue
                 try:
-                    pool.replace(candidate, blacklist.active(time.time()))
+                    if kind == 'vpngate':
+                        if candidate.country in active:
+                            continue
+                        pool.replace(candidate, blacklist.active(time.time()))
+                    else:
+                        if candidate.exit_id in active:
+                            continue
+                        pool.replace(candidate, blacklist.active(time.time()))
                 except (ProbeError, ValueError) as exc:
-                    logging.warning('country %s failed activation; trying next qualified candidate: %s', candidate.country, exc)
+                    logging.warning('%s %s failed activation; trying next qualified exit: %s',
+                                    'country' if kind == 'vpngate' else 'SOCKS5 exit',
+                                    candidate.country if kind == 'vpngate' else candidate.exit_id, exc)
                     if isinstance(exc, ProbeError) and not isinstance(exc, ClassificationError):
-                        blacklist.add(candidate.ip, 'activation probe failed', time.time())
+                        dead = candidate.ip if kind == 'vpngate' else candidate.hint_exit_ip
+                        if dead:
+                            blacklist.add(dead, 'activation probe failed', time.time())
             if stop_event.is_set():
                 return
             if not pool.routes():
-                raise RuntimeError('no country passed activation checks')
+                raise RuntimeError('no exit passed activation checks')
             current, current_lock = {}, threading.RLock()
+
+            def bridge_exits():
+                exits = list(router.countries())
+                for route in pool.routes().values():
+                    if route.kind == 'socks5':
+                        exits.append(Exit(route.exit_id, route.country, route.label, route.socks_host,
+                                          route.socks_port, route.vless_port, route.hy2_port,
+                                          route.socks_user, route.socks_pass))
+                return exits
 
             def authorize():
                 if stop_event.is_set():
@@ -184,19 +232,20 @@ def serve(args, stop_event):
                     raise RuntimeError('bridge is reconfiguring')
                 active = pool.routes()
                 config = dict(runtime.config)
-                config['inbounds'] = [row for row in config['inbounds'] if row['tag'].rsplit('-', 1)[1] in active]
+                config['inbounds'] = [row for row in config['inbounds'] if tag_exit_id(row['tag']) in active]
                 return subscription(config, name, args.hostname)
 
             http = subscription_server(args.subscription_port, secret, authorize, render)
             http_thread = threading.Thread(target=http.serve_forever, daemon=True)
-            healer = Healer(pool, blacklist, args.state_dir / 'health.sqlite3')
+            healer = Healer(pool, blacklist, args.state_dir / 'health.sqlite3',
+                            socks5_loader=load_socks5_exits if args.socks5_exits is not None else None)
             healer_thread = threading.Thread(target=healer.run, args=(stop_event,), daemon=True)
             try:
                 http_thread.start()
                 healer_thread.start()
                 while not stop_event.is_set():
                     try:
-                        with open_bridge(panel, ledger, source, router.countries(), secret,
+                        with open_bridge(panel, ledger, source, bridge_exits(), secret,
                                          args.certificate, args.key, args.state_dir, proto,
                                          image=args.bridge_image, listen=str(args.listen),
                                          stats_port=args.stats_port, stop_event=stop_event) as runtime:
@@ -212,7 +261,7 @@ def serve(args, stop_event):
                                     for client in clients
                                 },
                             })
-                            logging.info('service ready with %d qualified countries; access details are private',
+                            logging.info('service ready with %d qualified exits; access details are private',
                                          len(pool.routes()))
                             while not stop_event.is_set():
                                 started = time.monotonic()

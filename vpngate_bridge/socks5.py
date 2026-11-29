@@ -1,0 +1,142 @@
+"""Static SOCKS5 exits: config loading and exit-id grammar.
+
+A SOCKS5 exit is a remote proxy the bridge dials directly (no OpenVPN
+container). The runtime config is a root-owned 0600 JSON file listing the
+exits the operator has curated; it is the scope, not a discovery feed.
+Proxy URLs, usernames, passwords and tokens must never be logged.
+"""
+import ipaddress
+import json
+import os
+import re
+import stat
+import urllib.parse
+from dataclasses import dataclass
+from pathlib import Path
+
+MAX_CONFIG_BYTES = 1024 * 1024
+_EXIT_ID = re.compile(r'[a-z0-9]+(?:-[a-z0-9]+)*')
+_COUNTRY = re.compile(r'[A-Z]{2}')
+_HOSTNAME_LABEL = re.compile(r'[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?')
+
+
+def is_exit_id(value):
+    """An exit id is a VPNGate country code (``US``) or a lowercase slug."""
+    return isinstance(value, str) and bool(
+        _COUNTRY.fullmatch(value) or _EXIT_ID.fullmatch(value))
+
+
+def is_hostname(host):
+    """A DNS name (one or more dot-separated labels), no trailing dot."""
+    if not isinstance(host, str) or not host or len(host) > 253:
+        return False
+    return all(_HOSTNAME_LABEL.fullmatch(label) for label in host.split('.'))
+
+
+def label_from_slug(slug):
+    """Derive the human label from an exit id (``us-wa-tukwila-01`` -> ``US-WA-Tukwila-01``)."""
+    if not is_exit_id(slug):
+        raise ValueError('invalid exit id')
+    parts = slug.split('-')
+    labeled = []
+    for index, part in enumerate(parts):
+        labeled.append(part.upper() if index < 2 else part[:1].upper() + part[1:])
+    return '-'.join(labeled)
+
+
+@dataclass(frozen=True)
+class SocksExit:
+    exit_id: str
+    country: str
+    region: str
+    city: str
+    proxy_host: str
+    proxy_port: int
+    username: str
+    password: str
+    hint_exit_ip: str = ''
+
+
+def parse_proxy_url(url):
+    """Split a ``socks5h://user:pass@host:port`` URL; never log the result.
+
+    Returns ``(host, port, username, password)``. The URL must carry a
+    non-empty username and password; anything else is a load-time error.
+    """
+    if not isinstance(url, str) or not url:
+        raise ValueError('invalid proxy URL')
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme != 'socks5h' or parsed.path or parsed.query or parsed.fragment:
+        raise ValueError('proxy URL must use the socks5h scheme without path, query or fragment')
+    if not parsed.hostname or parsed.port is None or not 1 <= parsed.port <= 65535:
+        raise ValueError('proxy URL requires a host and a port 1-65535')
+    username = urllib.parse.unquote(parsed.username) if parsed.username else ''
+    password = urllib.parse.unquote(parsed.password) if parsed.password else ''
+    if not username or not password:
+        raise ValueError('proxy URL requires a username and password')
+    host = parsed.hostname.lower()
+    return host, parsed.port, username, password
+
+
+def _record(exit_id, record):
+    if not is_exit_id(exit_id):
+        raise ValueError('invalid exit id')
+    country = record.get('country')
+    if not isinstance(country, str) or not _COUNTRY.fullmatch(country):
+        raise ValueError('exit country must be a two-letter code')
+    region = record.get('region', '')
+    city = record.get('city', '')
+    if not isinstance(region, str) or not isinstance(city, str):
+        raise ValueError('exit region and city must be strings')
+    proxy_url = record.get('proxy_url')
+    host, port, username, password = parse_proxy_url(proxy_url)
+    hint = record.get('hint_exit_ip', '')
+    if hint:
+        address = ipaddress.ip_address(hint)
+        if not address.is_global:
+            raise ValueError('hint exit IP must be a public address')
+        hint = str(address)
+    return SocksExit(exit_id, country, region, city, host, port, username, password, hint)
+
+
+def load_exits(path):
+    """Load and validate the SOCKS5 exit config file.
+
+    The file must be a regular file with no group/other permissions
+    (mode 0600); a malformed entry fails the whole load, never silently
+    skipping it. Returns the exits in file order.
+    """
+    path = Path(path)
+    if path.is_symlink() or not path.is_file():
+        raise ValueError('SOCKS5 exit config must be a regular file')
+    mode = stat.S_IMODE(os.stat(path).st_mode)
+    if mode & 0o077:
+        raise ValueError('SOCKS5 exit config must not be group- or world-accessible')
+    payload = path.read_bytes()
+    if len(payload) > MAX_CONFIG_BYTES:
+        raise ValueError('SOCKS5 exit config exceeds 1 MiB')
+    try:
+        records = json.loads(payload)
+    except (ValueError, UnicodeError) as exc:
+        raise ValueError('SOCKS5 exit config is not valid JSON') from exc
+    if not isinstance(records, list):
+        raise ValueError('SOCKS5 exit config must be a JSON list')
+    exits, seen_ids, seen_endpoints, seen_hints = [], set(), set(), set()
+    for record in records:
+        if not isinstance(record, dict):
+            raise ValueError('SOCKS5 exit record must be an object')
+        exit_id = record.get('id')
+        if exit_id in seen_ids:
+            raise ValueError('duplicate SOCKS5 exit id')
+        exit_ = _record(exit_id, record)
+        endpoint = (exit_.proxy_host, exit_.proxy_port)
+        if endpoint in seen_endpoints:
+            raise ValueError('duplicate SOCKS5 proxy endpoint')
+        if exit_.hint_exit_ip:
+            if exit_.hint_exit_ip in seen_hints:
+                raise ValueError('duplicate SOCKS5 exit IP')
+            seen_hints.add(exit_.hint_exit_ip)
+        seen_ids.add(exit_id)
+        seen_endpoints.add(endpoint)
+        exits.append(exit_)
+    return exits

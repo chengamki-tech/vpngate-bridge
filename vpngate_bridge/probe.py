@@ -19,11 +19,18 @@ class ClassificationError(ProbeError):
     """Unavailable metadata rejects a candidate without proving its subnet is bad."""
 
 
-def _curl(proxy, url, output, format_string):
+def _curl(proxy, url, output, format_string, *, proxy_auth=None):
     command = ['curl', '--disable', '--silent', '--show-error', '--fail', '--noproxy', '',
                '--socks5-hostname', proxy, '--proto', '=https', '--connect-timeout', '10',
                '--max-time', '10', '--max-filesize', '1048576', '--output', output,
                '--write-out', format_string, url]
+    if proxy_auth is not None:
+        user, password = proxy_auth
+        if not isinstance(user, str) or not user or not isinstance(password, str) or not password:
+            raise ValueError('invalid proxy credentials')
+        # Credentials travel only in the curl argv, never in a log line or error.
+        # Index 9 is just after the '--socks5-hostname' value at index 8.
+        command[9:9] = ['--proxy-user', user + ':' + password]
     try:
         result = subprocess.run(command, check=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=11)
         return result.stdout.decode('ascii').strip()
@@ -31,14 +38,22 @@ def _curl(proxy, url, output, format_string):
         raise ProbeError('gateway request failed') from exc
 
 
-def probe(candidate, proxy, api_key):
+def probe(expected_country, uptime_ms, proxy, api_key, *, proxy_auth=None):
     if not re.fullmatch(r'[A-Za-z0-9.-]+:[0-9]{1,5}', proxy) or not 1 <= int(proxy.rsplit(':', 1)[1]) <= 65535:
         raise ValueError('invalid SOCKS address')
+    if not isinstance(expected_country, str) or not re.fullmatch(r'[A-Z]{2}', expected_country):
+        raise ValueError('invalid expected country')
+    if type(uptime_ms) is not int or uptime_ms < 0:
+        raise ValueError('invalid uptime')
+    if proxy_auth is not None:
+        user, password = proxy_auth
+        if not isinstance(user, str) or not user or not isinstance(password, str) or not password:
+            raise ValueError('invalid proxy credentials')
     ips, latencies = [], []
     for _ in range(3):
         try:
             # The first line is curl's body; the last is its end-to-end time.
-            body = _curl(proxy, 'https://api.ipify.org/', '-', '\n%{time_total}')
+            body = _curl(proxy, 'https://api.ipify.org/', '-', '\n%{time_total}', proxy_auth=proxy_auth)
             address, elapsed = body.splitlines()
             address = str(ipaddress.ip_address(address))
             seconds = float(elapsed)
@@ -79,13 +94,13 @@ def probe(candidate, proxy, api_key):
     except (OSError, ValueError, TypeError, KeyError):
         # Do not chain exceptions: URL errors can contain the API key.
         raise ClassificationError('exit classification invalid response') from None
-    preliminary = Measurement(candidate.country, country, ips[0], hosting, tuple(latencies), 0, candidate.uptime_ms)
+    preliminary = Measurement(expected_country, country, ips[0], hosting, tuple(latencies), 0, uptime_ms)
     if score(preliminary) is None:
         raise ProbeError('exit did not meet country, hosting, latency or address requirements')
     try:
-        speed = float(_curl(proxy, 'https://speed.cloudflare.com/__down?bytes=1000000', '/dev/null', '%{speed_download}')) * 8
+        speed = float(_curl(proxy, 'https://speed.cloudflare.com/__down?bytes=1000000', '/dev/null', '%{speed_download}', proxy_auth=proxy_auth)) * 8
         if not math.isfinite(speed) or speed <= 0:
             raise ValueError('invalid speed')
     except (ValueError, TypeError) as exc:
         raise ProbeError('speed test failed') from exc
-    return Measurement(candidate.country, country, ips[0], hosting, tuple(latencies), speed, candidate.uptime_ms)
+    return Measurement(expected_country, country, ips[0], hosting, tuple(latencies), speed, uptime_ms)

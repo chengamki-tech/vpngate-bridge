@@ -5,6 +5,8 @@ import uuid
 from dataclasses import dataclass
 from pathlib import PurePosixPath
 
+from .socks5 import is_exit_id, is_hostname
+
 
 @dataclass(frozen=True)
 class Client:
@@ -14,12 +16,35 @@ class Client:
 
 
 @dataclass(frozen=True)
+class Exit:
+    """One advertised exit: a VPNGate relay or a static SOCKS5 proxy.
+
+    socks_user/socks_pass are None for VPNGate exits and carry the proxy
+    credentials for SOCKS5 exits; their presence is what selects the
+    kind-aware host validation in build_config.
+    """
+    exit_id: str
+    country: str
+    label: str
+    socks_host: str
+    socks_port: int
+    vless_port: int
+    hy2_port: int
+    socks_user: str = None
+    socks_pass: str = None
+
+
+@dataclass(frozen=True)
 class Country:
     code: str
     socks_host: str
     socks_port: int
     vless_port: int
     hy2_port: int
+
+    def as_exit(self):
+        return Exit(self.code, self.code, self.code, self.socks_host, self.socks_port,
+                    self.vless_port, self.hy2_port)
 
 
 def build_config(countries, clients, certificate_path, key_path, *, stats_port=10085):
@@ -45,34 +70,58 @@ def build_config(countries, clients, certificate_path, key_path, *, stats_port=1
         hy2_users.append({'name': user.name, 'password': user.password})
     if type(stats_port) is not int or not 1 <= stats_port <= 65535:
         raise ValueError('invalid stats port')
-    codes, ports = set(), {stats_port}
+    exit_ids, ports = set(), {stats_port}
     inbounds, outbounds, rules = [], [], []
     tls = {'enabled': True, 'certificate_path': certificate_path, 'key_path': key_path}
-    for country in countries:
-        try:
-            address = ipaddress.ip_address(country.socks_host)
-        except ValueError as exc:
-            raise ValueError('SOCKS host must be a private IPv4 address') from exc
-        if (not re.fullmatch(r'[A-Z]{2}', country.code) or country.code in codes
-                or address.version != 4 or not address.is_private or address.is_loopback or address.is_link_local):
-            raise ValueError('invalid country or gateway address')
-        for port in (country.socks_port, country.vless_port, country.hy2_port):
+    for entry in countries:
+        exit = entry.as_exit() if isinstance(entry, Country) else entry
+        if exit.socks_user is None:
+            try:
+                address = ipaddress.ip_address(exit.socks_host)
+            except ValueError as exc:
+                raise ValueError('SOCKS host must be a private IPv4 address') from exc
+            if (not re.fullmatch(r'[A-Z]{2}', exit.country) or address.version != 4
+                    or not address.is_private or address.is_loopback or address.is_link_local):
+                raise ValueError('invalid country or gateway address')
+            server = str(address)
+        else:
+            try:
+                address = ipaddress.ip_address(exit.socks_host)
+            except ValueError:
+                if not is_hostname(exit.socks_host):
+                    raise ValueError('SOCKS5 host must be a public address or hostname')
+                server = exit.socks_host
+            else:
+                if not address.is_global:
+                    raise ValueError('SOCKS5 host must be a public address or hostname')
+                server = str(address)
+            if not re.fullmatch(r'[A-Z]{2}', exit.country):
+                raise ValueError('invalid country')
+            if not exit.socks_pass:
+                raise ValueError('SOCKS5 exit requires credentials')
+        if not is_exit_id(exit.exit_id) or exit.exit_id in exit_ids:
+            raise ValueError('invalid or duplicate exit id')
+        for port in (exit.socks_port, exit.vless_port, exit.hy2_port):
             if type(port) is not int or not 1 <= port <= 65535:
                 raise ValueError('invalid port')
-        if country.vless_port == country.hy2_port or ports.intersection((country.vless_port, country.hy2_port)):
+        if exit.vless_port == exit.hy2_port or ports.intersection((exit.vless_port, exit.hy2_port)):
             raise ValueError('duplicate public port')
-        codes.add(country.code)
-        ports.update((country.vless_port, country.hy2_port))
-        code = country.code
+        exit_ids.add(exit.exit_id)
+        ports.update((exit.vless_port, exit.hy2_port))
+        tag = exit.exit_id
         inbounds.extend([
-            {'type': 'vless', 'tag': 'vless-' + code, 'listen': '0.0.0.0', 'listen_port': country.vless_port,
+            {'type': 'vless', 'tag': 'vless-' + tag, 'listen': '0.0.0.0', 'listen_port': exit.vless_port,
              'users': vless_users, 'tls': tls, 'transport': {'type': 'ws', 'path': '/ws'}},
-            {'type': 'hysteria2', 'tag': 'hy2-' + code, 'listen': '0.0.0.0', 'listen_port': country.hy2_port,
+            {'type': 'hysteria2', 'tag': 'hy2-' + tag, 'listen': '0.0.0.0', 'listen_port': exit.hy2_port,
              'users': hy2_users, 'tls': tls},
         ])
-        outbounds.append({'type': 'socks', 'tag': 'socks-' + code, 'server': str(address),
-                          'server_port': country.socks_port, 'version': '5', 'network': 'tcp'})
-        rules.append({'inbound': ['vless-' + code, 'hy2-' + code], 'outbound': 'socks-' + code})
+        outbound = {'type': 'socks', 'tag': 'socks-' + tag, 'server': server,
+                    'server_port': exit.socks_port, 'version': '5', 'network': 'tcp'}
+        if exit.socks_user is not None:
+            outbound['username'] = exit.socks_user
+            outbound['password'] = exit.socks_pass
+        outbounds.append(outbound)
+        rules.append({'inbound': ['vless-' + tag, 'hy2-' + tag], 'outbound': 'socks-' + tag})
     rules.append({'action': 'reject'})
     return {'inbounds': inbounds, 'outbounds': outbounds, 'route': {'rules': rules},
             'experimental': {'v2ray_api': {'listen': f'127.0.0.1:{stats_port}',

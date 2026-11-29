@@ -54,6 +54,19 @@ def _label(name, label):
         raise
 
 
+class DirectGateway:
+    """Null-opener for static SOCKS5 exits: no container, just the endpoint.
+
+    Same open() protocol as DockerGateway, so the scanner can treat a
+    configured proxy exactly like a disposable gateway. The endpoint itself
+    is the exit; nothing is started or torn down.
+    """
+
+    @contextmanager
+    def open(self, exit):
+        yield f'{exit.proxy_host}:{exit.proxy_port}'
+
+
 class DockerGateway:
     def __init__(self, network, image='vpngate-gateway', cpus=0.5, memory_mb=128, instance_id=None):
         if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]*', network):
@@ -147,7 +160,7 @@ class DockerGateway:
                     raise GatewayError('gateway did not receive an IP address') from exc
                 if ip.version != 4 or not ip.is_private or ip.is_loopback or ip.is_link_local:
                     raise GatewayError('gateway address is not a private IPv4 address')
-                deadline = time.monotonic() + 10
+                deadline = time.monotonic() + 35
                 while time.monotonic() < deadline:
                     try:
                         with socket.create_connection((str(ip), 1080), timeout=.3):
@@ -155,7 +168,7 @@ class DockerGateway:
                     except OSError:
                         time.sleep(.2)
                 else:
-                    raise ProbeError('gateway did not become ready within 10 seconds')
+                    raise ProbeError('gateway did not become ready within 35 seconds')
                 yield f'{ip}:1080'
             finally:
                 if attempted:

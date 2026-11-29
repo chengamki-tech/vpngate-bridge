@@ -1,12 +1,41 @@
+import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 from vpngate_bridge.fetcher import Candidate
-from vpngate_bridge.healer import Healer
+from vpngate_bridge.healer import DAY, WEEK, Healer, check_route
 from vpngate_bridge.pool import ActiveRoute
 from vpngate_bridge.selection import Blacklist, Measurement
 from vpngate_bridge.probe import ClassificationError, ProbeError
+from vpngate_bridge.socks5 import SocksExit
+
+
+class FakeSocksPool:
+    def __init__(self, route):
+        self.live = {route.exit_id: route}
+        self.api_key = None
+        self.events = []
+    def routes(self): return dict(self.live)
+    def remove(self, exit_id, *, expected=None):
+        assert self.live[exit_id] == expected
+        self.events.append(('remove', exit_id))
+        del self.live[exit_id]
+    def replace(self, exit, blocked, *, expected_absent=False, exit_id=None):
+        assert expected_absent
+        slot = exit_id or exit.exit_id
+        assert slot not in self.live
+        self.events.append(('replace', slot, exit.exit_id))
+        route = ActiveRoute(exit.country, '', '1.0.0.1', exit.proxy_host, exit.proxy_port,
+                            20000, 20001, exit_id=slot, kind='socks5', region=exit.region, city=exit.city,
+                            socks_user=exit.username, socks_pass=exit.password)
+        self.live[slot] = route
+        return route
+
+
+def socks_route(exit_id='us-wa-tukwila-01', host='proxy.example.com', exit_ip='8.8.4.4'):
+    return ActiveRoute('US', '', exit_ip, host, 1080, 20000, 20001, exit_id=exit_id, kind='socks5',
+                       region='Washington', city='Tukwila', socks_user='user', socks_pass='pass')
 
 
 class FakePool:
@@ -77,6 +106,84 @@ class HealerTests(unittest.TestCase):
                 self.assertEqual(pool.events, [('remove', 'JP')])
                 healer.tick(now=2500)
             self.assertEqual(pool.events, [('remove', 'JP'), ('replace', 'JP')])
+
+    def test_check_route_passes_proxy_auth_for_socks5_only(self):
+        with patch('vpngate_bridge.healer._curl', return_value='8.8.4.4\n0.200') as curl:
+            self.assertTrue(check_route(socks_route()))
+            self.assertEqual(curl.call_args.args[0], 'proxy.example.com:1080')
+            self.assertEqual(curl.call_args.kwargs, {'proxy_auth': ('user', 'pass')})
+            vpngate = ActiveRoute('JP', '8.8.8.8', '8.8.4.4', '172.18.0.2', 1080, 20000, 20001)
+            self.assertTrue(check_route(vpngate))
+            self.assertEqual(curl.call_args.kwargs, {'proxy_auth': None})
+        with patch('vpngate_bridge.healer._curl', return_value='1.0.0.1\n0.200'):
+            self.assertFalse(check_route(socks_route()))
+
+    def test_socks5_replacement_prefers_same_region_and_keeps_slot_and_ports(self):
+        with tempfile.TemporaryDirectory() as directory:
+            pool = FakeSocksPool(socks_route())
+            blacklist = Blacklist(Path(directory) / 'blacklist.sqlite')
+            tacoma = SocksExit('us-wa-tukwila-02', 'US', 'Washington', 'Tacoma', 'proxy2.example.com', 1080, 'user', 'pass', '1.0.0.2')
+            portland = SocksExit('us-or-portland-01', 'US', 'Oregon', 'Portland', 'proxy3.example.com', 1080, 'user', 'pass', '1.0.0.3')
+            loader = lambda: [tacoma, portland]
+            healer = Healer(pool, blacklist, Path(directory) / 'health.sqlite', check=lambda _: False, socks5_loader=loader)
+            ranked = [(portland, Measurement('US', 'US', '1.0.0.3', False, (100,)*3, 100, 0)),
+                      (tacoma, Measurement('US', 'US', '1.0.0.2', False, (900,)*3, 1, 0))]
+            with patch('vpngate_bridge.healer.scan_socks5', return_value=ranked) as scanner:
+                healer.tick(now=100)
+                healer.tick(now=700)
+            # Same-region Tacoma wins even though Portland scored higher.
+            self.assertEqual(pool.events, [('remove', 'us-wa-tukwila-01'), ('replace', 'us-wa-tukwila-01', 'us-wa-tukwila-02')])
+            self.assertEqual((pool.live['us-wa-tukwila-01'].vless_port, pool.live['us-wa-tukwila-01'].hy2_port), (20000, 20001))
+            self.assertEqual(healer._pending(), [])
+            self.assertEqual(set(blacklist.active(700)), {'8.8.4.0/24'})
+            scanned = scanner.call_args.args[0]
+            self.assertEqual([exit.exit_id for exit in scanned], ['us-wa-tukwila-02', 'us-or-portland-01'])
+
+    def test_three_strikes_in_24h_escalate_to_week_blacklist_with_cooldown(self):
+        with tempfile.TemporaryDirectory() as directory:
+            pool = FakePool(ActiveRoute('JP', '8.8.8.8', '8.8.4.4', '172.18.0.2', 1080, 20000, 20001))
+            blacklist = Blacklist(Path(directory) / 'blacklist.sqlite')
+            c2, c3 = Candidate('1.1.1.1', 'JP', 1, 1, 'x'), Candidate('2.2.2.2', 'JP', 1, 1, 'x')
+            m2 = Measurement('JP', 'JP', '1.0.0.1', False, (100,)*3, 100, 1)
+            healer = Healer(pool, blacklist, Path(directory) / 'health.sqlite',
+                            fetcher=lambda: {'JP': [c2, c3]}, check=lambda _: False)
+            scans = [{'JP': (c2, m2)}, {'JP': (c3, m2)}, {}]
+            with patch('vpngate_bridge.healer.scan', side_effect=scans):
+                healer.tick(now=100)   # death 1 brewing: failure 1
+                healer.tick(now=700)   # failure 2 -> remove, replace with c2 (strikes 1, DAY)
+                self.assertEqual(pool.events, [('remove', 'JP'), ('replace', 'JP')])
+                healer.tick(now=1300)  # new route fails once
+                healer.tick(now=1900)  # fails twice but still cooling down from the 700 replacement
+                self.assertEqual(pool.events, [('remove', 'JP'), ('replace', 'JP')])
+                self.assertEqual(pool.routes()['JP'].server_ip, '1.1.1.1')
+                healer.tick(now=2600)  # cooldown over -> remove, replace with c3 (strikes 2, DAY)
+                self.assertEqual(pool.events, [('remove', 'JP'), ('replace', 'JP'), ('remove', 'JP'), ('replace', 'JP')])
+                healer.tick(now=3200)
+                healer.tick(now=3800)  # cooling down again
+                self.assertEqual(pool.events, [('remove', 'JP'), ('replace', 'JP'), ('remove', 'JP'), ('replace', 'JP')])
+                healer.tick(now=4500)  # third death in 24h -> WEEK blacklist, no standby left
+            self.assertEqual(pool.routes(), {})
+            self.assertEqual(set(blacklist.active(4500 + 3 * DAY)), {'1.0.0.0/24', '2.2.2.0/24'})
+            self.assertNotIn('1.0.0.0/24', blacklist.active(4500 + 8 * DAY))
+            self.assertEqual(healer._note_death('JP', 4500 + 9 * DAY), DAY)
+
+    def test_old_health_schema_migrates_to_exit_ids_and_keeps_rows(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'health.sqlite'
+            with sqlite3.connect(path) as db:
+                db.execute('CREATE TABLE health (country TEXT PRIMARY KEY, server TEXT NOT NULL, exit_ip TEXT NOT NULL, failures INTEGER NOT NULL, pending INTEGER NOT NULL)')
+                db.execute("INSERT INTO health VALUES ('JP', '8.8.8.8', '8.8.4.4', 1, 0)")
+            pool = FakePool(ActiveRoute('JP', '8.8.8.8', '8.8.4.4', '172.18.0.2', 1080, 20000, 20001))
+            blacklist = Blacklist(Path(directory) / 'blacklist.sqlite')
+            healer = Healer(pool, blacklist, path, fetcher=lambda: {'JP': []}, check=lambda _: False)
+            with sqlite3.connect(path) as db:
+                columns = [row[1] for row in db.execute('PRAGMA table_info(health)')]
+                self.assertIn('exit_id', columns)
+                self.assertIn('strikes', columns)
+                self.assertIn('replaced_at', columns)
+                self.assertEqual(db.execute('SELECT exit_id, failures FROM health').fetchall(), [('JP', 1)])
+            healer.tick(now=100)
+            self.assertEqual(len(healer._pending()), 1)
 
     def test_real_pool_and_healer_switch_route_after_two_failures(self):
         from contextlib import contextmanager
