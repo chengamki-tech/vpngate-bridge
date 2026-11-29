@@ -102,14 +102,17 @@ class Panel:
             # HTTP errors and URLs may contain secrets; do not expose their details.
             raise PanelError('invalid panel response') from None
 
+    def _fetch_csrf_token(self):
+        token = self._request('csrf-token').get('obj')
+        if not isinstance(token, str) or not token or len(token) > 256 or any(ord(ch) < 33 or ord(ch) > 126 for ch in token):
+            raise PanelError('invalid panel CSRF token')
+        return token
+
     def login(self, *, two_factor_code=None):
         self._logged_in = False
         self._cookies.clear()
         self._csrf = None
-        token = self._request('csrf-token').get('obj')
-        if not isinstance(token, str) or not token or len(token) > 256 or any(ord(ch) < 33 or ord(ch) > 126 for ch in token):
-            raise PanelError('invalid panel CSRF token')
-        self._csrf = token
+        self._csrf = self._fetch_csrf_token()
         body = {'username': self._username, 'password': self._password}
         if two_factor_code is not None:
             if not isinstance(two_factor_code, str) or not two_factor_code:
@@ -118,6 +121,11 @@ class Panel:
         self._request('login', body)
         if not self._cookies:
             raise PanelError('panel login did not provide a session cookie')
+        # Login rotates the session: the panel clears everything the
+        # anonymous session held, CSRF token included, so the pre-login
+        # token is stale and every later POST would fail CSRF validation
+        # (403). Re-fetch the token for the authenticated session.
+        self._csrf = self._fetch_csrf_token()
         self._logged_in = True
 
     def push_global_totals(self, source_guid, totals):
