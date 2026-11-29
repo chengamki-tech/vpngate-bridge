@@ -13,7 +13,16 @@ def run(*args):
     return subprocess.run(args, check=True, stdout=subprocess.DEVNULL)
 
 
-def install_firewall(server, port, protocol):
+def docker_host():
+    """The Docker bridge gateway (the host side), read before OpenVPN reroutes."""
+    route = subprocess.run(['ip', '-4', 'route', 'show', 'default', 'dev', 'eth0'],
+                           capture_output=True, text=True, check=True).stdout.split()
+    if len(route) < 3 or route[0] != 'default' or route[1] != 'via':
+        return None  # internal network: TCP only, UDP stays closed
+    return route[2]
+
+
+def install_firewall(server, port, protocol, host=None):
     # Default-deny first; never leave a permissive window if a later rule fails.
     for tool in ('iptables', 'ip6tables'):
         for chain in ('INPUT', 'OUTPUT', 'FORWARD'):
@@ -26,6 +35,13 @@ def install_firewall(server, port, protocol):
     run('iptables', '-A', 'OUTPUT', '-o', 'tun0', '-j', 'ACCEPT')
     run('iptables', '-A', 'OUTPUT', '-o', 'eth0', '-p', 'tcp', '--sport', '1080', '-m', 'conntrack', '--ctstate', 'ESTABLISHED', '-j', 'ACCEPT')
     run('iptables', '-A', 'OUTPUT', '-o', 'eth0', '-p', protocol, '-d', server, '--dport', port, '-j', 'ACCEPT')
+    if host is not None:
+        # SOCKS UDP ASSOCIATE relay: datagrams only from the host's bridge
+        # address (where the controller's router and the bridge live), and
+        # replies to it; destination traffic itself still leaves via tun0.
+        run('iptables', '-A', 'INPUT', '-i', 'eth0', '-p', 'udp', '-s', host, '-j', 'ACCEPT')
+        run('iptables', '-A', 'OUTPUT', '-o', 'eth0', '-p', 'udp', '-d', host,
+            '-m', 'conntrack', '--ctstate', 'ESTABLISHED', '-j', 'ACCEPT')
 
 
 def main():
@@ -36,7 +52,7 @@ def main():
     lines = config.splitlines()
     remote = next(line.split() for line in lines if line.startswith('remote '))
     protocol = next(line.split()[1] for line in lines if line.startswith('proto '))
-    install_firewall(remote[1], remote[2], 'tcp' if protocol == 'tcp-client' else 'udp')
+    install_firewall(remote[1], remote[2], 'tcp' if protocol == 'tcp-client' else 'udp', docker_host())
     # Avoid Docker's 127.0.0.11 DNS forwarding, which can bypass the tunnel.
     Path('/etc/resolv.conf').write_text('nameserver 1.1.1.1\n', encoding='ascii')
     fd = os.open('/tmp/client.ovpn', os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)

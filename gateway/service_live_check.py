@@ -15,7 +15,7 @@ import uuid
 from pathlib import Path
 from unittest.mock import patch
 
-from gateway.stack_live_check import exit_ip, outbound_from_link
+from gateway.stack_live_check import exit_ip, outbound_from_link, udp_exit_ip
 from vpngate_bridge.fetcher import fetch
 from vpngate_bridge.panel import Panel, PanelError
 from vpngate_bridge.meter import CounterLedger
@@ -193,6 +193,10 @@ def main():
                                 if actual != route['exit_ip'] or actual == direct:
                                     raise RuntimeError('service client did not use the selected VPNGate exit')
                                 print(f'actual service: protocol {index + 1} imported and exit matched', flush=True)
+                                udp_actual = udp_exit_ip(port)
+                                if udp_actual != route['exit_ip']:
+                                    raise RuntimeError('UDP destination traffic did not use the selected VPNGate exit')
+                                print(f'actual service: protocol {index + 1} UDP (STUN) exit matched', flush=True)
                             deadline = time.monotonic() + 15
                             while managed_client('service-ci').panel_bytes <= previous_usage:
                                 if errors:

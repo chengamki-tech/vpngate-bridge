@@ -116,7 +116,11 @@ def build_config(countries, clients, certificate_path, key_path, *, stats_port=1
              'users': hy2_users, 'tls': tls},
         ])
         outbound = {'type': 'socks', 'tag': 'socks-' + tag, 'server': server,
-                    'server_port': exit.socks_port, 'version': '5', 'network': 'tcp'}
+                    'server_port': exit.socks_port, 'version': '5'}
+        if exit.socks_user is not None:
+            # Static SOCKS5 providers rarely relay UDP; keep them TCP-only.
+            # VPNGate gateways relay UDP ASSOCIATE through their tunnel.
+            outbound['network'] = 'tcp'
         if exit.socks_user is not None:
             outbound['username'] = exit.socks_user
             outbound['password'] = exit.socks_pass

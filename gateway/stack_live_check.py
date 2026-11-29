@@ -5,6 +5,7 @@ import json
 import os
 import random
 import secrets
+import socket
 import subprocess
 import tempfile
 import threading
@@ -39,6 +40,51 @@ def exit_ip(port=None, host='127.0.0.1'):
     if result.returncode:
         raise ProbeError('subscribed client request failed')
     return str(ipaddress.ip_address(result.stdout.strip()))
+
+
+def udp_exit_ip(port, host='127.0.0.1', stun=('stun.l.google.com', 19302)):
+    """Exit IP seen by a STUN server through SOCKS5 UDP ASSOCIATE."""
+    import os
+    import struct
+    with socket.create_connection((host, port), timeout=10) as control:
+        control.sendall(b'\x05\x01\x00')
+        if control.recv(2) != b'\x05\x00':
+            raise ProbeError('SOCKS method rejected')
+        control.sendall(b'\x05\x03\x00\x01' + bytes(4) + bytes(2))
+        reply = control.recv(10)
+        if len(reply) < 10 or reply[1] != 0:
+            raise ProbeError('UDP ASSOCIATE rejected')
+        relay_host = socket.inet_ntoa(reply[4:8])
+        relay = ('127.0.0.1' if relay_host == '0.0.0.0' else relay_host, struct.unpack('!H', reply[8:10])[0])
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
+            udp.settimeout(5)
+            name = stun[0].encode()
+            transaction = os.urandom(12)
+            request = struct.pack('!HHI', 1, 0, 0x2112A442) + transaction
+            header = b'\x00\x00\x00\x03' + bytes([len(name)]) + name + struct.pack('!H', stun[1])
+            for _ in range(3):
+                udp.sendto(header + request, relay)
+                try:
+                    data, _ = udp.recvfrom(2048)
+                    break
+                except socket.timeout:
+                    continue
+            else:
+                raise ProbeError('no UDP reply through SOCKS')
+    # Skip the SOCKS UDP header (IPv4 or domain address).
+    offset = 4 + (4 if data[3] == 1 else 1 + data[4] if data[3] == 3 else 16) + 2
+    message = data[offset:]
+    if message[4:8] != struct.pack('!I', 0x2112A442) or message[8:20] != transaction:
+        raise ProbeError('unexpected STUN reply')
+    position = 20
+    while position + 4 <= len(message):
+        kind, length = struct.unpack('!HH', message[position:position + 4])
+        value = message[position + 4:position + 4 + length]
+        if kind == 0x0020 and value[1] == 1:  # XOR-MAPPED-ADDRESS, IPv4
+            raw = struct.unpack('!I', value[4:8])[0] ^ 0x2112A442
+            return str(ipaddress.ip_address(raw))
+        position += 4 + length + (-length % 4)
+    raise ProbeError('STUN reply without a mapped address')
 
 
 def outbound_from_link(link, certificate_path='/work/cert.pem'):
