@@ -1,10 +1,21 @@
 """Scan through disposable gateways and return measured winners only."""
 import ipaddress
 import logging
+import re
 import time
 
 from .probe import ClassificationError, ProbeError, probe
 from .selection import choose, score
+
+
+def filter_countries(grouped, countries):
+    """Keep only the requested country groups; no request keeps everything."""
+    if not countries:
+        return dict(grouped)
+    allowed = {code.strip().upper() for code in countries if code.strip()}
+    if not allowed or any(not re.fullmatch(r'[A-Z]{2}', code) for code in allowed):
+        raise ValueError('invalid country filter')
+    return {code: candidates for code, candidates in grouped.items() if code in allowed}
 
 
 def scan(grouped, gateways, api_key, blocked, max_countries, *, exclude_exits=(), blacklist=None, now=None, stop_event=None):

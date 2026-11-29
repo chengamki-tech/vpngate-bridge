@@ -7,7 +7,7 @@ from pathlib import Path
 from unittest.mock import patch
 from vpngate_bridge.fetcher import Candidate
 from vpngate_bridge.probe import ClassificationError, ProbeError
-from vpngate_bridge.scanner import scan, scan_ranked
+from vpngate_bridge.scanner import filter_countries, scan, scan_ranked
 from vpngate_bridge.selection import Blacklist, Measurement
 
 
@@ -32,6 +32,17 @@ class ScannerTests(unittest.TestCase):
         with patch('vpngate_bridge.scanner.probe', side_effect=results):
             ranked = scan_ranked({'JP': candidates[:2], 'US': candidates[2:]}, Gateway(), 'key', ())
         self.assertEqual([candidate.ip for candidate, _ in ranked], ['8.8.8.8', '9.9.9.9', '1.1.1.1'])
+
+    def test_filter_countries_keeps_only_requested_groups(self):
+        grouped = {'JP': [Candidate('8.8.8.8', 'JP', 100, 1, 'x')],
+                   'US': [Candidate('9.9.9.9', 'US', 100, 1, 'x')]}
+        self.assertEqual(filter_countries(grouped, ('us',)), {'US': grouped['US']})
+        self.assertEqual(filter_countries(grouped, ()), grouped)
+        self.assertEqual(filter_countries(grouped, ('US', 'JP')), grouped)
+        with self.assertRaises(ValueError):
+            filter_countries(grouped, ('USA',))
+        with self.assertRaises(ValueError):
+            filter_countries(grouped, ('',))
 
     def test_failure_is_not_advertised_and_gateway_is_closed(self):
         gateway = Gateway()

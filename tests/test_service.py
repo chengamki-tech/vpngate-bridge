@@ -145,6 +145,17 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(self.sources[0], self.sources[1])
         self.assertFalse((self.state / 'access.json').exists())
 
+    def test_countries_filter_limits_scan_to_requested_countries(self):
+        self.args = parser().parse_args(['--state-dir', str(self.state), '--network', 'vgb-private',
+                                        '--hostname', 'bridge.test', '--certificate', str(self.root / 'cert.pem'),
+                                        '--key', str(self.root / 'key.pem'), '--subscription-port', '0',
+                                        '--countries', 'US'])
+        self.scan.return_value = []
+        with self.assertRaisesRegex(RuntimeError, 'no qualified'):
+            serve(self.args, threading.Event())
+        self.scan.assert_called_once()
+        self.assertEqual(self.scan.call_args.args[0], {})
+
     def test_state_lock_prevents_concurrent_service_and_canceled_activation_never_launches(self):
         self.state.mkdir(mode=0o700)
         with (self.state / 'scan.lock').open('a') as lock:

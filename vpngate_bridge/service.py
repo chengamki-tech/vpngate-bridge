@@ -29,7 +29,7 @@ from .probe import ClassificationError, ProbeError
 from .coordinator import AccessRevoked
 from .router import GatewayRouter
 from .runtime import open_bridge, recover_bridges
-from .scanner import scan_ranked
+from .scanner import filter_countries, scan_ranked
 from .selection import Blacklist
 from .subscription import subscription, subscription_hostname
 from .subscription_http import client_token, subscription_server
@@ -48,6 +48,8 @@ def parser():
     command.add_argument('--first-port', default=20000, type=int)
     command.add_argument('--last-port', default=60000, type=int)
     command.add_argument('--max-countries', default=8, type=int)
+    command.add_argument('--countries', default=None,
+                         help='comma-separated country codes to scan, e.g. US; unset scans every country')
     command.add_argument('--cpus', default=.5, type=float)
     command.add_argument('--memory-mb', default=128, type=int)
     command.add_argument('--gateway-image', default='vpngate-gateway')
@@ -130,7 +132,8 @@ def serve(args, stop_event):
         removed = gateways.cleanup_orphans()
         if removed:
             logging.info('removed %d orphan gateways from this deployment instance', removed)
-        ranked = scan_ranked(fetch(), gateways, os.environ.get('IPAPI_IS_KEY'), blacklist.active(time.time()),
+        ranked = scan_ranked(filter_countries(fetch(), args.countries.split(',') if args.countries else ()),
+                             gateways, os.environ.get('IPAPI_IS_KEY'), blacklist.active(time.time()),
                              blacklist=blacklist, stop_event=stop_event)
         if stop_event.is_set():
             return
