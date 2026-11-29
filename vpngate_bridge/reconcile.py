@@ -83,7 +83,7 @@ def reconcile(state_dir, ledger, panel, reason, *, now, out=sys.stdout):
     if pending is not None:
         # An epoch without a manifest (e.g. lost during the zero-count bootstrap).
         totals = ledger.reconcile(pending['epoch'], reason, now=now)
-        _push_verified(panel, source, _panel_clients(panel), totals, None)
+        _push_verified(panel, source, _panel_clients(panel), totals, None, ledger, now)
         print(f"closed epoch {pending['epoch']} at its last sample and synchronized the panel", file=out)
 
 

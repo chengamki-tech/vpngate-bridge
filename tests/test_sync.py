@@ -5,10 +5,16 @@ from vpngate_bridge.meter import MeterError
 from vpngate_bridge.sync import sync_bridge_usage, sync_final_usage
 
 
+def fresh_ledger():
+    ledger = Mock()
+    ledger.panel_state.side_effect = lambda names: {name: (0, 0, 0, 0, 0) for name in names}
+    return ledger
+
+
 class SyncTests(unittest.TestCase):
     def test_syncs_verified_totals_and_returns_eligible_clients(self):
         client = PanelClient('alice', 'id', 'sub', True, 0, 1000, 300)
-        panel, ledger = Mock(), Mock()
+        panel, ledger = Mock(), fresh_ledger()
         panel._request.return_value = {'obj': [{'enable': False}]}
         panel.clients.return_value = [client]
         ledger.usage.return_value = (100, 200)
@@ -23,7 +29,7 @@ class SyncTests(unittest.TestCase):
         sync_final_usage(panel, ledger, 'source', 'epoch', {'alice': ('id', 'sub')})
         panel.push_global_totals.assert_called_once_with('source', {'alice': (100, 200)})
     def test_unknown_usage_or_active_xray_inbound_fails_closed(self):
-        panel, ledger = Mock(), Mock()
+        panel, ledger = Mock(), fresh_ledger()
         panel._request.return_value = {'obj': [{'enable': True}]}
         with self.assertRaises(PanelError): sync_bridge_usage(panel, ledger, 'source', ['alice'], now=100)
         panel.push_global_totals.assert_not_called()
@@ -34,7 +40,7 @@ class SyncTests(unittest.TestCase):
         with self.assertRaises(MeterError): sync_bridge_usage(panel, ledger, 'source', ['alice'], now=100)
 
     def test_never_overwrites_higher_existing_panel_usage(self):
-        panel, ledger = Mock(), Mock()
+        panel, ledger = Mock(), fresh_ledger()
         panel._request.return_value = {'obj': [{'enable': False}]}
         panel.clients.return_value = [PanelClient('alice', 'id', 'sub', True, 0, 1000, 300, 200, 100)]
         ledger.usage.return_value = (100, 200)

@@ -16,6 +16,7 @@ class CounterLedger:
         with sqlite3.connect(self.path) as db:
             db.execute('CREATE TABLE IF NOT EXISTS meter_state (id INTEGER PRIMARY KEY CHECK(id=1), epoch TEXT NOT NULL, clean INTEGER NOT NULL, certain INTEGER NOT NULL, valid INTEGER NOT NULL, sampled INTEGER NOT NULL)')
             db.execute('CREATE TABLE IF NOT EXISTS meter_users (name TEXT PRIMARY KEY, active INTEGER NOT NULL, raw_up INTEGER NOT NULL, raw_down INTEGER NOT NULL, total_up INTEGER NOT NULL, total_down INTEGER NOT NULL)')
+            db.execute('CREATE TABLE IF NOT EXISTS meter_panel (name TEXT PRIMARY KEY, base_up INTEGER NOT NULL, base_down INTEGER NOT NULL, pushed_up INTEGER NOT NULL, pushed_down INTEGER NOT NULL, pushed_at INTEGER NOT NULL)')
             db.execute('CREATE TABLE IF NOT EXISTS meter_audit (id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, epoch TEXT NOT NULL, action TEXT NOT NULL, reason TEXT NOT NULL, sampled INTEGER NOT NULL, totals TEXT NOT NULL)')
 
     def begin(self, epoch, users):
@@ -169,3 +170,29 @@ class CounterLedger:
                      'totals': json.loads(totals)}
                     for at, epoch, action, reason, sampled, totals in db.execute(
                         'SELECT at, epoch, action, reason, sampled, totals FROM meter_audit ORDER BY id')]
+
+    def panel_state(self, names):
+        """Per client: the ledger totals at the last panel reset (base) and the
+        relative usage last verified on the panel (pushed) with its time."""
+        with sqlite3.connect(self.path) as db:
+            rows = {name: (bu, bd, pu, pd, at) for name, bu, bd, pu, pd, at in db.execute(
+                'SELECT name, base_up, base_down, pushed_up, pushed_down, pushed_at FROM meter_panel')}
+        return {name: rows.get(name, (0, 0, 0, 0, 0)) for name in names}
+
+    def rebase(self, name, totals, reason, *, now):
+        """An operator reset the client's panel traffic: count from these totals."""
+        with sqlite3.connect(self.path) as db:
+            db.execute('BEGIN IMMEDIATE')
+            db.execute('INSERT INTO meter_panel VALUES (?, ?, ?, 0, 0, ?) ON CONFLICT(name) DO UPDATE SET '
+                       'base_up=excluded.base_up, base_down=excluded.base_down, pushed_up=0, pushed_down=0, '
+                       'pushed_at=excluded.pushed_at', (name, totals[0], totals[1], now))
+            db.execute('INSERT INTO meter_audit (at, epoch, action, reason, sampled, totals) VALUES (?, ?, ?, ?, ?, ?)',
+                       (now, '', 'panel-reset', reason, now, json.dumps({name: list(totals)})))
+
+    def mark_pushed(self, relative, *, now):
+        with sqlite3.connect(self.path) as db:
+            db.execute('BEGIN IMMEDIATE')
+            for name, (up, down) in relative.items():
+                db.execute('INSERT INTO meter_panel VALUES (?, 0, 0, ?, ?, ?) ON CONFLICT(name) DO UPDATE SET '
+                           'pushed_up=excluded.pushed_up, pushed_down=excluded.pushed_down, '
+                           'pushed_at=excluded.pushed_at', (name, up, down, now))
