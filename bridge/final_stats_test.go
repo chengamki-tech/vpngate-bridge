@@ -158,3 +158,21 @@ func TestFinalSnapshotFailureDoesNotCreateAValidFile(t *testing.T) {
 		t.Fatal("invalid generation accepted")
 	}
 }
+
+type headroomPacketConn struct {
+	N.PacketConn
+}
+
+func (headroomPacketConn) FrontHeadroom() int { return 16 }
+func (headroomPacketConn) RearHeadroom() int  { return 4 }
+
+func TestFinalWrappersReportInnerHeadroomWithoutUpstream(t *testing.T) {
+	service := &StatsService{}
+	wrapped := service.guardPacket(headroomPacketConn{})
+	if front, rear := N.CalculateFrontHeadroom(wrapped), N.CalculateRearHeadroom(wrapped); front != 16 || rear != 4 {
+		t.Fatalf("headroom hidden by the final gate: front %d rear %d", front, rear)
+	}
+	if _, exposed := wrapped.(interface{ Upstream() any }); exposed {
+		t.Fatal("final gate must not expose its upstream")
+	}
+}

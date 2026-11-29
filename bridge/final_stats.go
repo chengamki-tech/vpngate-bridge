@@ -52,6 +52,15 @@ func (c *finalConn) Write(p []byte) (int, error) {
 	return c.Conn.Write(p)
 }
 
+// Buffer headroom must still be reported through the wrapper: hiding it
+// makes sing-box allocate packets without the front space an inner writer
+// (e.g. the VLESS mux packet conn) needs, and that writer then panics with
+// "buffer overflow". Only sizes are forwarded, never the upstream itself,
+// so no read or write can bypass the counting gate.
+func (c *finalConn) FrontHeadroom() int  { return N.CalculateFrontHeadroom(c.Conn) }
+func (c *finalConn) RearHeadroom() int   { return N.CalculateRearHeadroom(c.Conn) }
+func (c *finalConn) ReaderOverhead() int { return N.CalculateReaderOverhead(c.Conn) }
+
 func (s *StatsService) guardTCP(conn net.Conn) net.Conn {
 	return &finalConn{Conn: conn, state: &s.finalState}
 }
@@ -79,6 +88,10 @@ func (c *finalPacketConn) WritePacket(buffer *buf.Buffer, destination M.Socksadd
 	}
 	return c.PacketConn.WritePacket(buffer, destination)
 }
+
+func (c *finalPacketConn) FrontHeadroom() int  { return N.CalculateFrontHeadroom(c.PacketConn) }
+func (c *finalPacketConn) RearHeadroom() int   { return N.CalculateRearHeadroom(c.PacketConn) }
+func (c *finalPacketConn) ReaderOverhead() int { return N.CalculateReaderOverhead(c.PacketConn) }
 
 func (s *StatsService) guardPacket(conn N.PacketConn) N.PacketConn {
 	return &finalPacketConn{PacketConn: conn, state: &s.finalState}
