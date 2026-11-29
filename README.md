@@ -18,7 +18,7 @@ VPNGate servers are operated by volunteers. Its [logging policy](https://www.vpn
 
 ## Quick start (one host)
 
-On a fresh Debian/Ubuntu VPS with TUN enabled and a DNS name pointing at it:
+On a fresh Debian/Ubuntu or Oracle Linux 9 / RHEL 9 VPS with TUN enabled and a DNS name pointing at it:
 
 ```sh
 git clone https://github.com/chengamki-tech/vpngate-bridge.git

@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# One-shot installer for a fresh Debian/Ubuntu host (run as root).
+# One-shot installer for a fresh Debian/Ubuntu or Oracle Linux 9 / RHEL 9
+# host (run as root).
 #
 #   sudo bash scripts/install.sh --domain bridge.example.com --email you@example.com
 #
@@ -20,7 +21,8 @@ CONF="/etc/vpngate-bridge"
 NETWORK="vgb-private"
 PANEL_PORT=2053
 
-DOMAIN="" EMAIL="" CERT="" KEY="" SELF_SIGNED=0
+DOMAIN="" EMAIL="" CERT="" KEY="" SELF_SIGNED=0 ACME_SERVER=""
+PKG=""
 COUNTRIES="" MAX_COUNTRIES="" FIRST_USER="user1" FIREWALL=1
 PANEL_URL_ARG="" PANEL_USER_ARG="" PANEL_PASS_ARG=""
 
@@ -30,6 +32,9 @@ Usage: install.sh --domain DOMAIN [options]
 
   --domain DOMAIN        public DNS name pointing at this host (required)
   --email EMAIL          Let's Encrypt account e-mail (default TLS method)
+  --acme-server URL      ACME directory URL (default: Let's Encrypt
+                         production; testing only, e.g. a local Pebble
+                         server -- needs REQUESTS_CA_BUNDLE for its CA)
   --cert FILE --key FILE use an existing certificate instead
   --self-signed          throwaway certificate, for testing only
   --countries US,JP      only scan these countries (default: all)
@@ -39,7 +44,7 @@ Usage: install.sh --domain DOMAIN [options]
   --panel-url URL        use an existing bridge-only 3x-ui panel
   --panel-user USER      ... and its username
   --panel-pass PASS      ... and its password (prefer editing panel.env afterwards)
-  --no-firewall          do not touch ufw
+  --no-firewall          do not touch ufw/firewalld
 USAGE
 }
 
@@ -58,6 +63,7 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --domain) DOMAIN="${2:-}"; shift 2 ;;
     --email) EMAIL="${2:-}"; shift 2 ;;
+    --acme-server) ACME_SERVER="${2:-}"; shift 2 ;;
     --cert) CERT="${2:-}"; shift 2 ;;
     --key) KEY="${2:-}"; shift 2 ;;
     --self-signed) SELF_SIGNED=1; shift ;;
@@ -75,7 +81,9 @@ done
 
 [ "$(id -u)" -eq 0 ] || die "run as root (sudo)"
 [ "$(uname -s)" = Linux ] || die "Linux required"
-command -v apt-get >/dev/null || die "only Debian/Ubuntu (apt) hosts are supported"
+if command -v apt-get >/dev/null; then PKG=apt
+elif command -v dnf >/dev/null; then PKG=dnf
+else die "unsupported OS: need apt-get (Debian/Ubuntu) or dnf (Oracle Linux 9 / RHEL 9)"; fi
 [[ "$DOMAIN" =~ ^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+$ ]] \
   || die "--domain must be a DNS name such as bridge.example.com"
 if [ -n "$CERT$KEY" ]; then
@@ -98,13 +106,40 @@ SOURCE="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 [ -f "$SOURCE/vpngate_bridge/service.py" ] || die "run this script from a vpngate-bridge checkout"
 
 step "Installing packages"
-export DEBIAN_FRONTEND=noninteractive
-apt-get update -qq
-PACKAGES="ca-certificates curl python3 iproute2 openssl nginx rsync"
-[ -n "$EMAIL" ] && [ -z "$CERT" ] && PACKAGES="$PACKAGES certbot"
-command -v docker >/dev/null || PACKAGES="$PACKAGES docker.io"
-# shellcheck disable=SC2086
-apt-get install -y -qq $PACKAGES >/dev/null
+if [ "$PKG" = apt ]; then
+  export DEBIAN_FRONTEND=noninteractive
+  apt-get update -qq
+  PACKAGES="ca-certificates curl python3 iproute2 openssl nginx rsync"
+  [ -n "$EMAIL" ] && [ -z "$CERT" ] && PACKAGES="$PACKAGES certbot"
+  command -v docker >/dev/null || PACKAGES="$PACKAGES docker.io"
+  # shellcheck disable=SC2086
+  apt-get install -y -qq $PACKAGES >/dev/null
+else
+  # Oracle Linux 9 / RHEL 9: EPEL carries certbot, Docker CE its own repo.
+  dnf install -y -q oracle-epel-release-el9 2>/dev/null || dnf install -y -q epel-release
+  if ! command -v docker >/dev/null && [ ! -f /etc/yum.repos.d/docker-ce.repo ]; then
+    cat > /etc/yum.repos.d/docker-ce.repo <<EOF
+[docker-ce-stable]
+name=Docker CE Stable - $(uname -m)
+baseurl=https://download.docker.com/linux/centos/$(rpm -E %{rhel})/$(uname -m)/stable
+enabled=1
+gpgcheck=1
+gpgkey=https://download.docker.com/linux/centos/gpg
+EOF
+  fi
+  PACKAGES="ca-certificates curl python3 iproute openssl nginx rsync iptables-nft"
+  [ -n "$EMAIL" ] && [ -z "$CERT" ] && PACKAGES="$PACKAGES certbot"
+  command -v docker >/dev/null || PACKAGES="$PACKAGES docker-ce docker-ce-cli containerd.io"
+  # --allowerasing: EL images ship curl-minimal, whose version can skew
+  # against the curl in the repos; without it the solver refuses the job.
+  # shellcheck disable=SC2086
+  dnf install -y -q --allowerasing $PACKAGES >/dev/null
+  # EPEL ships iptables-legacy, which can win docker-ce's (iptables-nft or
+  # iptables) dependency and fail on EL9 nf_tables kernels without iptable_nat.
+  if [ -x /usr/sbin/iptables-nft ] && command -v alternatives >/dev/null; then
+    alternatives --set iptables /usr/sbin/iptables-nft >/dev/null 2>&1 || true
+  fi
+fi
 systemctl enable --now docker >/dev/null
 python3 -c 'import sys; sys.exit(sys.version_info < (3, 9))' || die "Python 3.9+ required"
 modprobe tun 2>/dev/null || true
@@ -164,17 +199,45 @@ else
   CERT="/etc/letsencrypt/live/$DOMAIN/fullchain.pem" KEY="/etc/letsencrypt/live/$DOMAIN/privkey.pem"
   if [ ! -f "$CERT" ]; then
     systemctl stop nginx || true
-    certbot certonly --standalone --non-interactive --agree-tos -m "$EMAIL" -d "$DOMAIN"
+    if [ -n "$ACME_SERVER" ]; then
+      certbot certonly --standalone --non-interactive --agree-tos --server "$ACME_SERVER" -m "$EMAIL" -d "$DOMAIN"
+    else
+      certbot certonly --standalone --non-interactive --agree-tos -m "$EMAIL" -d "$DOMAIN"
+    fi
   fi
   # The bridge bind-mounts the certificate at start, so a renewal needs a
   # clean service restart (a normal stop closes the accounting epoch).
   install -d /etc/letsencrypt/renewal-hooks/deploy
   cat > /etc/letsencrypt/renewal-hooks/deploy/vpngate-bridge.sh <<'HOOK'
 #!/bin/sh
-systemctl reload nginx || true
+# The pre hook stops nginx for the standalone challenge, so reload only
+# when it is actually running (a reload on a stopped unit just prints noise).
+if systemctl is-active --quiet nginx; then systemctl reload nginx; fi
 systemctl try-restart vpngate-bridge || true
 HOOK
   chmod 0755 /etc/letsencrypt/renewal-hooks/deploy/vpngate-bridge.sh
+  # Renewal uses the standalone authenticator on port 80, which nginx holds,
+  # so stop nginx before the challenge and start it back afterwards. Without
+  # these hooks the first scheduled renewal fails with "Could not bind TCP
+  # port 80": the initial issuance works because install.sh stops nginx
+  # first, and a renewal inside the authorization reuse window skips the
+  # challenge entirely and hides the problem.
+  install -d /etc/letsencrypt/renewal-hooks/pre /etc/letsencrypt/renewal-hooks/post
+  cat > /etc/letsencrypt/renewal-hooks/pre/vpngate-bridge.sh <<'HOOK'
+#!/bin/sh
+systemctl stop nginx || true
+HOOK
+  cat > /etc/letsencrypt/renewal-hooks/post/vpngate-bridge.sh <<'HOOK'
+#!/bin/sh
+systemctl start nginx || true
+HOOK
+  chmod 0755 /etc/letsencrypt/renewal-hooks/pre/vpngate-bridge.sh /etc/letsencrypt/renewal-hooks/post/vpngate-bridge.sh
+  # certbot ships a twice-daily renew timer; on EL9 it is disabled by
+  # default, so arm it here (on Debian it is already enabled and running;
+  # harmless). --now matters: enable alone only starts it after a reboot.
+  for timer in certbot-renew.timer certbot.timer; do
+    systemctl enable --now "$timer" 2>/dev/null || true
+  done
 fi
 
 step "Writing service configuration"
@@ -197,15 +260,25 @@ sed -e "s#bridge.example.com#$DOMAIN#g" \
     -e "s#/etc/vpngate-bridge/tls/privkey.pem#$KEY#" \
     "$PREFIX/deploy/nginx.conf" > /etc/nginx/conf.d/vpngate-bridge.conf
 nginx -t -q
+if command -v selinuxenabled >/dev/null && selinuxenabled && command -v setsebool >/dev/null; then
+  setsebool -P httpd_can_network_connect 1 >/dev/null
+fi
 systemctl enable --now nginx >/dev/null
 systemctl reload nginx
 
-if [ "$FIREWALL" -eq 1 ] && command -v ufw >/dev/null && ufw status | grep -q 'Status: active'; then
-  step "Opening firewall ports"
-  ufw allow 80/tcp >/dev/null
-  ufw allow 443/tcp >/dev/null
-  ufw allow 20000:60000/tcp >/dev/null
-  ufw allow 20000:60000/udp >/dev/null
+if [ "$FIREWALL" -eq 1 ]; then
+  if command -v ufw >/dev/null && ufw status | grep -q 'Status: active'; then
+    step "Opening firewall ports"
+    ufw allow 80/tcp >/dev/null
+    ufw allow 443/tcp >/dev/null
+    ufw allow 20000:60000/tcp >/dev/null
+    ufw allow 20000:60000/udp >/dev/null
+  elif command -v firewall-cmd >/dev/null && systemctl is-active --quiet firewalld; then
+    step "Opening firewall ports"
+    firewall-cmd --permanent --add-service=http --add-service=https >/dev/null
+    firewall-cmd --permanent --add-port=20000-60000/tcp --add-port=20000-60000/udp >/dev/null
+    firewall-cmd --reload >/dev/null
+  fi
 fi
 
 step "Preparing the panel and first client"

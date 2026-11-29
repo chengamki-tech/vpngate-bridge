@@ -7,6 +7,7 @@ from vpngate_bridge.panel import Panel, PanelError
 
 class Handler(BaseHTTPRequestHandler):
     calls = []
+    fail_clients_once = False
     clients = [{'id': 1, 'email': 'alice@example.com', 'uuid': 'bf000d23-0752-40b4-affe-68f7707a9661', 'subId': 'sub1', 'totalGB': 1000, 'expiryTime': 200000, 'enable': True, 'traffic': {'up': 100, 'down': 200, 'enable': True}}]
     def log_message(self, *args): pass
     def reply(self, body, status=200, headers=()):
@@ -21,9 +22,16 @@ class Handler(BaseHTTPRequestHandler):
         # token minted before login is stale afterwards; later POSTs must
         # carry the token minted for the authenticated session.
         if self.path == '/prefix/login':
-            expected_token, expected_cookie = 'csrf-test', 'session=preauth'
-        else:
-            expected_token, expected_cookie = 'csrf-rotated', 'session=abc'
+            # A fresh login uses the pre-login token; a re-login after the
+            # session expired carries the token minted for the old session.
+            # Either is accepted; the panel issues a fresh session cookie.
+            pairs = (('csrf-test', 'session=preauth'), ('csrf-rotated', 'session=abc'))
+            if (self.headers.get('X-CSRF-Token'), self.headers.get('Cookie')) not in pairs:
+                self.reply({'success': False}, 403)
+            else:
+                self.reply({'success': True}, headers=[('Set-Cookie', 'session=abc; Path=/prefix/')])
+            return
+        expected_token, expected_cookie = 'csrf-rotated', 'session=abc'
         if self.headers.get('X-CSRF-Token') != expected_token or self.headers.get('Cookie') != expected_cookie:
             self.reply({'success': False}, 403)
         else:
@@ -35,6 +43,12 @@ class Handler(BaseHTTPRequestHandler):
                 self.reply({'success': True, 'obj': 'csrf-rotated'})
             else:
                 self.reply({'success': True, 'obj': 'csrf-test'}, headers=[('Set-Cookie', 'session=preauth; Path=/prefix/')])
+        elif self.path == '/prefix/panel/api/clients/list' and Handler.fail_clients_once:
+            # The session died: the panel answers the first call after
+            # expiry with 404, as the real panel does for unauthenticated
+            # API calls.
+            Handler.fail_clients_once = False
+            self.reply({'success': False}, 404)
         elif self.path != '/prefix/panel/api/clients/list' or self.headers.get('Cookie') != 'session=abc':
             self.reply({'success': False}, 403)
         else: self.reply({'success': True, 'obj': Handler.clients})
@@ -53,6 +67,7 @@ class PanelTests(unittest.TestCase):
         cls.server.server_close()
     def setUp(self):
         Handler.calls = []
+        Handler.fail_clients_once = False
         Handler.clients = [{'id': 1, 'email': 'alice@example.com', 'uuid': 'bf000d23-0752-40b4-affe-68f7707a9661', 'subId': 'sub1', 'totalGB': 1000, 'expiryTime': 200000, 'enable': True, 'traffic': {'up': 100, 'down': 200, 'enable': True}}]
     def panel(self): return Panel(f'http://127.0.0.1:{self.server.server_port}/prefix/', 'admin', 'secret')
     def test_login_and_read_clients_using_session_cookie(self):
@@ -70,6 +85,17 @@ class PanelTests(unittest.TestCase):
         self.assertFalse(clients[0].authorized(now_ms=100000, unreported_bridge_bytes=700))
         self.assertFalse(clients[0].authorized(now_ms=100000, unreported_bridge_bytes=None))
 
+    def test_expired_session_relogs_in_and_retries(self):
+        panel = self.panel()
+        panel.login()
+        Handler.fail_clients_once = True
+        clients = panel.clients()
+        self.assertEqual(len(clients), 1)
+        # The dead session cost one 404, one fresh login, and one retry.
+        logins = [call for call in Handler.calls if call[0] == '/prefix/login']
+        self.assertEqual(len(logins), 2)
+        lists = [call for call in Handler.calls if call[0] == '/prefix/panel/api/clients/list']
+        self.assertEqual(len(lists), 2)
     def test_post_after_login_uses_rotated_csrf_token(self):
         panel = self.panel()
         panel.login()

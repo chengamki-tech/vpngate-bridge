@@ -70,8 +70,9 @@ class Panel:
         self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect(), urllib.request.HTTPCookieProcessor(self._cookies))
         self._logged_in = False
         self._csrf = None
+        self._two_factor_code = None
 
-    def _request(self, path, body=None):
+    def _request_once(self, path, body=None):
         data = None if body is None else json.dumps(body).encode('utf-8')
         headers = {'Content-Type': 'application/json', 'Accept': 'application/json', 'User-Agent': 'vpngate-bridge/0.1'}
         if body is not None and self._csrf:
@@ -102,8 +103,28 @@ class Panel:
             # HTTP errors and URLs may contain secrets; do not expose their details.
             raise PanelError('invalid panel response') from None
 
+    def _request(self, path, body=None):
+        """One request, recovering from an expired panel session.
+
+        The panel answers unauthenticated API calls with 404, so a
+        session that died mid-run looks like a missing endpoint; the live
+        service died on exactly that about six hours after login. When a
+        call fails that way while logged in, log in again once (replaying
+        the two-factor code given at login) and retry once instead of
+        killing the service; a second failure still raises.
+        """
+        try:
+            return self._request_once(path, body)
+        except PanelError as exc:
+            message = str(exc)
+            if (not self._logged_in or not message.startswith('panel HTTP ')
+                    or message[len('panel HTTP '):] not in ('401', '403', '404')):
+                raise
+            self.login(two_factor_code=self._two_factor_code)
+            return self._request_once(path, body)
+
     def _fetch_csrf_token(self):
-        token = self._request('csrf-token').get('obj')
+        token = self._request_once('csrf-token').get('obj')
         if not isinstance(token, str) or not token or len(token) > 256 or any(ord(ch) < 33 or ord(ch) > 126 for ch in token):
             raise PanelError('invalid panel CSRF token')
         return token
@@ -112,13 +133,14 @@ class Panel:
         self._logged_in = False
         self._cookies.clear()
         self._csrf = None
+        self._two_factor_code = two_factor_code
         self._csrf = self._fetch_csrf_token()
         body = {'username': self._username, 'password': self._password}
         if two_factor_code is not None:
             if not isinstance(two_factor_code, str) or not two_factor_code:
                 raise ValueError('invalid two-factor code')
             body['twoFactorCode'] = two_factor_code
-        self._request('login', body)
+        self._request_once('login', body)
         if not self._cookies:
             raise PanelError('panel login did not provide a session cookie')
         # Login rotates the session: the panel clears everything the
