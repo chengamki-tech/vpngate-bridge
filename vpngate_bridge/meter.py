@@ -1,4 +1,5 @@
 """Persist cumulative per-user counters and fail closed on uncertain epochs."""
+import json
 import re
 import sqlite3
 import time
@@ -15,6 +16,7 @@ class CounterLedger:
         with sqlite3.connect(self.path) as db:
             db.execute('CREATE TABLE IF NOT EXISTS meter_state (id INTEGER PRIMARY KEY CHECK(id=1), epoch TEXT NOT NULL, clean INTEGER NOT NULL, certain INTEGER NOT NULL, valid INTEGER NOT NULL, sampled INTEGER NOT NULL)')
             db.execute('CREATE TABLE IF NOT EXISTS meter_users (name TEXT PRIMARY KEY, active INTEGER NOT NULL, raw_up INTEGER NOT NULL, raw_down INTEGER NOT NULL, total_up INTEGER NOT NULL, total_down INTEGER NOT NULL)')
+            db.execute('CREATE TABLE IF NOT EXISTS meter_audit (id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, epoch TEXT NOT NULL, action TEXT NOT NULL, reason TEXT NOT NULL, sampled INTEGER NOT NULL, totals TEXT NOT NULL)')
 
     def begin(self, epoch, users):
         try:
@@ -126,3 +128,44 @@ class CounterLedger:
                 raise MeterError('a finalized certain meter epoch is required')
             return {name: (up, down) for name, up, down in db.execute(
                 'SELECT name, total_up, total_down FROM meter_users WHERE active=1')}
+
+    def pending(self):
+        """Describe an epoch that ended without a verified final snapshot."""
+        with sqlite3.connect(self.path) as db:
+            db.execute('BEGIN')
+            state = db.execute('SELECT epoch, clean, certain, sampled FROM meter_state WHERE id=1').fetchone()
+            if not state or state[1]:
+                return None
+            totals = {name: (up, down) for name, up, down in db.execute(
+                'SELECT name, total_up, total_down FROM meter_users WHERE active=1')}
+            return {'epoch': state[0], 'certain': bool(state[2]), 'sampled': state[3], 'totals': totals}
+
+    def reconcile(self, epoch, reason, *, now=None):
+        """Operator decision: close an unclean epoch at its last recorded sample.
+
+        The accepted totals are the last values committed by record(), a
+        lower bound of real usage (traffic after that sample is lost, never
+        invented). The decision is written to meter_audit.
+        """
+        if now is None:
+            now = int(time.time())
+        if not isinstance(reason, str) or not reason.strip() or len(reason) > 500:
+            raise ValueError('a reconciliation reason is required')
+        with sqlite3.connect(self.path) as db:
+            db.execute('BEGIN IMMEDIATE')
+            state = db.execute('SELECT epoch, clean, sampled FROM meter_state WHERE id=1').fetchone()
+            if not state or state[0] != epoch or state[1]:
+                raise MeterError('no unclean meter epoch with this id')
+            totals = {name: (up, down) for name, up, down in db.execute(
+                'SELECT name, total_up, total_down FROM meter_users WHERE active=1')}
+            db.execute('INSERT INTO meter_audit (at, epoch, action, reason, sampled, totals) VALUES (?, ?, ?, ?, ?, ?)',
+                       (now, epoch, 'accept-last-sample', reason.strip(), state[2], json.dumps(totals, sort_keys=True)))
+            db.execute('UPDATE meter_state SET clean=1, certain=1, valid=0 WHERE id=1')
+        return totals
+
+    def audit(self):
+        with sqlite3.connect(self.path) as db:
+            return [{'at': at, 'epoch': epoch, 'action': action, 'reason': reason, 'sampled': sampled,
+                     'totals': json.loads(totals)}
+                    for at, epoch, action, reason, sampled, totals in db.execute(
+                        'SELECT at, epoch, action, reason, sampled, totals FROM meter_audit ORDER BY id')]

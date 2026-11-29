@@ -50,8 +50,21 @@ ssh -L 2053:127.0.0.1:2053 root@bridge.example.com
 
 然后在浏览器打开 `/etc/vpngate-bridge/panel.env` 里的 `PANEL_URL`。
 
+## 崩溃后恢复
+
+- 只有控制器被杀：桥接容器会在 10 秒租约到期后自己停下，并写出最终流量快照。下次启动时自动结算，不需要任何操作。
+- 整台机器断电，或桥接容器被强杀：没有可信的最终快照，服务会拒绝启动，以免把流量记成 0。处理步骤：
+
+```sh
+vgb stop
+vgb reconcile                         # 先看：最后一次计数采样，最多是崩溃前约 5 秒
+vgb reconcile --accept-last-sample --reason "机房断电"
+vgb start
+```
+
+结算按最后一次采样的数值计（这是真实用量的下限），会写入审计记录，可以用 `vgb reconcile --audit` 查看。
+
 ## 已知限制
 
 - 只支持目的地为 TCP 的流量（SOCKS CONNECT），UDP 目的地尚未实现。
-- 控制器被强制杀死（崩溃）后，流量账本需要人工对账才能再次启动；正常 `systemctl stop/restart` 没问题。
-- 证书续期后会自动重启一次服务以加载新证书。
+- 证书续期后会自动重启服务，重启会重新扫描节点，期间订阅会短暂不可用。

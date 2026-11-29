@@ -110,6 +110,11 @@ def _secret(path):
     return secret
 
 
+def panel_source(secret):
+    """Stable 3x-ui traffic source GUID for this state directory."""
+    return str(uuid.uuid5(uuid.NAMESPACE_URL, hmac.new(secret, b'panel-source', hashlib.sha256).hexdigest()))
+
+
 def _write_access(path, value):
     filename = None
     try:
@@ -148,7 +153,7 @@ def serve(args, stop_event):
         if (host and not host.startswith('unix://')) or not context.startswith('unix://'):
             raise RuntimeError('a local Docker Unix socket is required')
         secret = _secret(args.state_dir / 'subscription.key')
-        source = str(uuid.uuid5(uuid.NAMESPACE_URL, hmac.new(secret, b'panel-source', hashlib.sha256).hexdigest()))
+        source = panel_source(secret)
         # A stable per-state-directory gateway instance id, derived from the
         # persisted secret with its own HMAC domain. It is not the secret
         # itself, and it lets a restarted service attribute orphan gateways

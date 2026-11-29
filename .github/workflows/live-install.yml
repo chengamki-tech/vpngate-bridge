@@ -6,7 +6,7 @@ permissions:
 jobs:
   install:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 150
     steps:
       - uses: actions/checkout@v4
       - run: sudo mkdir -p /dev/net && if [ ! -c /dev/net/tun ]; then sudo mknod /dev/net/tun c 10 200; fi
@@ -18,19 +18,15 @@ jobs:
           sudo vgb users | grep -q '^user1'
           sudo vgb add-user ci-second 1 1
           sudo vgb users | grep -q '^ci-second'
-      - name: Wait for subscriptions (depends on live VPNGate volunteers)
-        continue-on-error: true
-        run: |
-          for _ in $(seq 1 150); do
-            if sudo vgb links > links.txt 2>/dev/null; then break; fi
-            state="$(systemctl is-active vpngate-bridge || true)"
-            echo "service: $state"
-            sleep 10
-          done
-          sudo vgb links > links.txt
-          url="$(head -n1 links.txt | cut -f2)"
-          curl -fsS -k --resolve bridge.test:443:127.0.0.1 "$url" | base64 -d | grep -c '://'
+      - name: Subscriptions become ready
+        run: sudo bash gateway/install_live_check.sh ready
+      - name: Certificate renewal is served after the renewal hook's restart
+        run: sudo bash gateway/install_live_check.sh renew
+      - name: Controller-only crash finishes its epoch automatically on restart
+        run: sudo bash gateway/install_live_check.sh controller-crash
+      - name: Hard bridge loss is blocked, then reconciled with an audit entry
+        run: sudo bash gateway/install_live_check.sh hard-crash
       - if: always()
         run: sudo vgb status || true
       - if: always()
-        run: sudo journalctl -u vpngate-bridge --no-pager -n 200 | sed -E 's#/sub/[A-Za-z0-9_-]+#/sub/<redacted>#g' || true
+        run: sudo journalctl -u vpngate-bridge --no-pager -n 300 | sed -E 's#/sub/[A-Za-z0-9_-]+#/sub/<redacted>#g' || true

@@ -16,6 +16,8 @@ Usage: vgb COMMAND
   users                   list clients with usage and expiry
   add-user NAME [GB] [DAYS]  add a client (quota GiB / validity days, 0 = unlimited)
   doctor                  preflight checks
+  reconcile [--accept-last-sample --reason TEXT] | reconcile --audit
+                          after a hard crash: close the lost epoch (audited)
   start | stop | restart  control the service
 USAGE
 }
@@ -58,6 +60,11 @@ PY
     load_env
     python3 -m vpngate_bridge.doctor --network "$VGB_NETWORK" --hostname "$VGB_HOSTNAME" \
       --certificate "$VGB_CERTIFICATE" --key "$VGB_KEY" --state-dir "$STATE"
+    ;;
+  reconcile)
+    shift
+    load_env
+    python3 -m vpngate_bridge.reconcile --state-dir "$STATE" "$@"
     ;;
   start|stop|restart) systemctl "$1" vpngate-bridge ;;
   -h|--help|help|"") usage ;;
