@@ -129,7 +129,12 @@ def load_exits(path):
         if exit_id in seen_ids:
             raise ValueError('duplicate SOCKS5 exit id')
         exit_ = _record(exit_id, record)
-        endpoint = (exit_.proxy_host, exit_.proxy_port)
+        # The endpoint identity includes the username: providers such as
+        # ur.io share one gateway host:port across many proxy clients, and
+        # the credential is what selects the client (and its exit). Two
+        # records on the same host:port with different credentials are
+        # different exits; only an identical host+port+username is a duplicate.
+        endpoint = (exit_.proxy_host, exit_.proxy_port, exit_.username)
         if endpoint in seen_endpoints:
             raise ValueError('duplicate SOCKS5 proxy endpoint')
         if exit_.hint_exit_ip:

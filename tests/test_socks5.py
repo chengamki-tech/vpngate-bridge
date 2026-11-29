@@ -84,6 +84,20 @@ class Socks5Tests(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         load_exits(write_config(directory, bad))
 
+    def test_load_exits_allows_shared_gateway_with_different_credentials(self):
+        # ur.io shares one gateway host:port across many proxy clients; the
+        # username (token) selects the client. Same host:port with different
+        # usernames and different hint IPs are distinct exits, not duplicates.
+        with tempfile.TemporaryDirectory() as directory:
+            path = write_config(directory, [
+                record('us-mn-hutchinson-01', 'socks5h://token-a:x@gateway.example.com:1080',
+                       region='Minnesota', city='Hutchinson', hint_exit_ip='8.8.4.4'),
+                record('us-id-boise-01', 'socks5h://token-b:x@gateway.example.com:1080',
+                       region='Idaho', city='Boise', hint_exit_ip='1.0.0.1'),
+            ])
+            exits = load_exits(path)
+            self.assertEqual([e.exit_id for e in exits], ['us-mn-hutchinson-01', 'us-id-boise-01'])
+
     def test_load_exits_requires_private_config_file(self):
         with tempfile.TemporaryDirectory() as directory:
             path = write_config(directory, [record()], mode=0o644)
