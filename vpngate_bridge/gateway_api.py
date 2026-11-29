@@ -18,6 +18,7 @@ import os
 import re
 import secrets
 import stat
+import tempfile
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -28,6 +29,7 @@ from .fetcher import fetch
 from .probe import ClassificationError, ProbeError
 from .scanner import scan_ranked, scan_socks5
 from .selection import score
+from .socks5 import vpngate_slot_id
 
 DEFAULT_PORT = 8091
 DEFAULT_TOKEN_FILE = '/etc/vpngate-bridge/gateway-api.token'
@@ -108,7 +110,8 @@ def _normalize_sources(value):
 
 
 def _normalize_count(value, limit):
-    if type(value) is not int or not 1 <= value <= limit:
+    # limit 0: the operator set no per-country cap; the user picks any count.
+    if type(value) is not int or value < 1 or (limit and value > limit):
         raise ApiError(400, 'invalid_count')
     return value
 
@@ -123,7 +126,7 @@ class GatewayManager:
     """Gateway intent and exit state on top of the live GatewayPool."""
 
     def __init__(self, pool, blacklist, *, fetcher=None, socks5_loader=None,
-                 subscription_provider=None):
+                 subscription_provider=None, state_path=None):
         self.pool, self.blacklist = pool, blacklist
         self.fetcher = fetch if fetcher is None else fetcher
         self.socks5_loader = socks5_loader
@@ -136,6 +139,62 @@ class GatewayManager:
         self._intents = {}
         self._measurements = {}
         self._disabled = {}
+        self.state_path = None if state_path is None else Path(state_path)
+
+    @staticmethod
+    def load_intents(path):
+        """Gateways the operator created, as {country: {sources, target_count}}."""
+        try:
+            value = json.loads(Path(path).read_text())
+        except FileNotFoundError:
+            return {}
+        if not isinstance(value, dict) or any(
+                not _COUNTRY.fullmatch(country) or not isinstance(intent, dict)
+                or type(intent.get('target_count')) is not int or intent['target_count'] < 1
+                or not isinstance(intent.get('sources'), list)
+                or not set(intent['sources']) <= set(_SOURCES) or not intent['sources']
+                for country, intent in value.items()):
+            raise ValueError('invalid gateway intent file')
+        return value
+
+    def restore(self, intents, *, stop_event=None):
+        """Rebuild operator-created gateways after a restart. A country that has
+        no qualified exit yet keeps its intent (shown with no exits)."""
+        for country, intent in sorted(intents.items()):
+            if stop_event is not None and stop_event.is_set():
+                return
+            try:
+                self.create_gateway(country, intent['sources'], intent['target_count'])
+            except ApiError as exc:
+                logging.warning('gateway %s not restored yet: %s', country, exc.error)
+                with self._state:
+                    self._intents[country] = dict(intent)
+                    self._save_intents()
+
+    def _save_intents(self):
+        if self.state_path is None:
+            return
+        filename = None
+        try:
+            with tempfile.NamedTemporaryFile('w', dir=self.state_path.parent, prefix='.gateways-',
+                                             delete=False) as output:
+                filename = output.name
+                json.dump(self._intents, output, sort_keys=True)
+                output.flush()
+                os.fsync(output.fileno())
+            os.replace(filename, self.state_path)
+        finally:
+            if filename and os.path.exists(filename):
+                os.unlink(filename)
+
+    def _free_vpngate_slots(self, country):
+        taken = set(self.pool.routes()) | set(self._disabled)
+        number = 1
+        while True:
+            exit_id = vpngate_slot_id(country, number)
+            if exit_id not in taken:
+                yield exit_id
+            number += 1
 
     # -- serialisation -------------------------------------------------
 
@@ -215,9 +274,7 @@ class GatewayManager:
     def _try_activate(self, candidate, kind, blocked, *, exit_id=None):
         """Activate one scanned candidate; None when it does not qualify."""
         try:
-            if kind == 'socks5':
-                return self.pool.replace(candidate, blocked, exit_id=exit_id)
-            return self.pool.replace(candidate, blocked)
+            return self.pool.replace(candidate, blocked, exit_id=exit_id)
         except ProbeError as exc:
             if not isinstance(exc, ClassificationError):
                 dead = candidate.hint_exit_ip if kind == 'socks5' else candidate.ip
@@ -261,7 +318,7 @@ class GatewayManager:
         ranked = self._scan_vpngate(country, blocked, exclude_ips)
         for candidate, measurement in ranked:
             try:
-                route = self._try_activate(candidate, kind, blocked)
+                route = self._try_activate(candidate, kind, blocked, exit_id=slot_exit_id)
             except _ActivationFailed:
                 return None
             if route is not None:
@@ -274,7 +331,8 @@ class GatewayManager:
             self._measurements[exit_id] = measurement
 
     def default_count(self):
-        return min(DEFAULT_EXITS_PER_COUNTRY, self.pool.max_exits_per_country)
+        limit = self.pool.max_exits_per_country
+        return min(DEFAULT_EXITS_PER_COUNTRY, limit) if limit else DEFAULT_EXITS_PER_COUNTRY
 
     # -- endpoints ------------------------------------------------------
 
@@ -313,13 +371,11 @@ class GatewayManager:
             for _, kind, candidate, measurement in ranked:
                 if len(activated) >= count:
                     break
-                # A VPNGate gateway occupies the country's single relay slot
-                # (exit id == country): a second one would replace the first
-                # and tear down a gateway that already qualified.
-                if kind == 'vpngate' and any(route.kind == 'vpngate' for route in activated):
-                    continue
+                # Each VPNGate relay takes the country's next free slot id, so
+                # an activation never replaces a gateway that already qualified.
+                slot = next(self._free_vpngate_slots(country)) if kind == 'vpngate' else None
                 try:
-                    route = self._try_activate(candidate, kind, blocked)
+                    route = self._try_activate(candidate, kind, blocked, exit_id=slot)
                 except _ActivationFailed:
                     limit_hit = True
                     break
@@ -333,6 +389,7 @@ class GatewayManager:
             with self._state:
                 self._intents[country] = {'sources': sorted(sources),
                                           'target_count': count}
+                self._save_intents()
                 return self._gateway_json(country)
 
     def delete_gateway(self, country):
@@ -354,6 +411,7 @@ class GatewayManager:
                     del self._disabled[exit_id]
                     self._measurements.pop(exit_id, None)
                 self._intents.pop(country, None)
+                self._save_intents()
             return {'country': country, 'removed': removed}
 
     def swap_exit(self, country, exit_id):

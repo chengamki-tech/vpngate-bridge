@@ -151,7 +151,7 @@ class GatewayApiTests(unittest.TestCase):
         self.assertEqual(body['exits'][0]['exitId'], 'US')
         self.assertEqual(body['exits'][0]['kind'], 'vpngate')
 
-    def test_create_keeps_the_first_vpngate_gateway_when_count_exceeds_one(self):
+    def test_create_puts_each_vpngate_relay_in_its_own_slot(self):
         base = self.start_server()
         second = Candidate('9.9.9.9', 'US', 1, 1, 'x')
         ranked = [(self.candidates[0], Measurement('US', 'US', '8.8.4.4', False,
@@ -160,13 +160,13 @@ class GatewayApiTests(unittest.TestCase):
                                        (100.0,) * 3, 1000000, 1))]
         with patch('vpngate_bridge.gateway_api.scan_ranked', return_value=ranked), \
                 patch('vpngate_bridge.gateway_api.scan_socks5', return_value=[]), \
-                patch('vpngate_bridge.pool.probe', return_value=ranked[0][1]) as probed:
+                patch('vpngate_bridge.pool.probe', side_effect=[ranked[0][1], ranked[1][1]]):
             status, body = self.request(base, '/gateways', 'POST',
                                         {'country': 'US', 'sources': 'vpngate', 'count': 3})
         self.assertEqual(status, 201)
-        self.assertEqual([exit['exitId'] for exit in body['exits']], ['US'])
+        self.assertEqual([exit['exitId'] for exit in body['exits']], ['US', 'us-vg-02'])
         self.assertEqual(self.pool.routes()['US'].server_ip, '8.8.8.8')
-        self.assertEqual(probed.call_count, 1)
+        self.assertEqual(self.pool.routes()['us-vg-02'].server_ip, '9.9.9.9')
         self.assertEqual(self.gateways.closed, [])
 
     def test_default_count_respects_the_per_country_limit(self):

@@ -23,7 +23,7 @@ sudo bash scripts/install.sh --domain bridge.example.com --email you@example.com
 | 参数 | 作用 |
 | --- | --- |
 | `--countries US,JP` | 只扫描这些国家 |
-| `--max-countries 4` | 最多同时启用几个国家 |
+| `--max-countries 4` | 最多同时启用几个国家，不填默认不限制 |
 | `--cert F --key F` | 使用已有证书 |
 | `--self-signed` | 自签证书，仅供测试 |
 | `--panel-url/--panel-user/--panel-pass` | 使用已有的 3x-ui 面板（必须所有入站都关闭） |

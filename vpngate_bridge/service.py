@@ -81,9 +81,9 @@ def parser():
     command.add_argument('--stats-port', default=10085, type=int)
     command.add_argument('--first-port', default=20000, type=int)
     command.add_argument('--last-port', default=60000, type=int)
-    command.add_argument('--max-countries', default=8, type=int)
-    command.add_argument('--max-exits', default=10, type=int)
-    command.add_argument('--max-exits-per-country', default=8, type=int)
+    command.add_argument('--max-countries', default=0, type=int, help='active VPNGate country cap, 0 = unlimited')
+    command.add_argument('--max-exits', default=0, type=int, help='total exit cap, 0 = unlimited')
+    command.add_argument('--max-exits-per-country', default=0, type=int, help='per-country exit cap, 0 = unlimited')
     command.add_argument('--socks5-exits', default=None, type=Path,
                          help='0600 JSON file of static SOCKS5 exits, e.g. /etc/vpngate-bridge/socks5-exits.json')
     command.add_argument('--countries', default=None,
@@ -134,8 +134,8 @@ def serve(args, stop_event):
         raise RuntimeError('the service requires a Linux host with local Docker')
     if (not 0 <= args.subscription_port <= 65535 or not 1 <= args.stats_port <= 65535
             or not 0 <= args.gateway_api_port <= 65535
-            or args.subscription_port == args.stats_port or args.max_countries < 1
-            or args.max_exits < 1 or args.max_exits_per_country < 1
+            or args.subscription_port == args.stats_port or args.max_countries < 0
+            or args.max_exits < 0 or args.max_exits_per_country < 0
             or args.gateway_api_port in (args.subscription_port, args.stats_port)):
         raise ValueError('invalid listener ports or exit limits')
     args.state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -178,9 +178,14 @@ def serve(args, stop_event):
         removed = gateways.cleanup_orphans()
         if removed:
             logging.info('removed %d orphan gateways from this deployment instance', removed)
-        ranked = scan_ranked(filter_countries(fetch(), args.countries.split(',') if args.countries else ()),
-                             gateways, os.environ.get('IPAPI_IS_KEY'), blacklist.active(time.time()),
-                             blacklist=blacklist, stop_event=stop_event)
+        # Gateways an operator created (countries and exit counts of their
+        # choice) are restored as created; only without any is discovery automatic.
+        intent_path = args.state_dir / 'gateways.json'
+        intents = GatewayManager.load_intents(intent_path)
+        ranked = [] if intents else scan_ranked(
+            filter_countries(fetch(), args.countries.split(',') if args.countries else ()),
+            gateways, os.environ.get('IPAPI_IS_KEY'), blacklist.active(time.time()),
+            blacklist=blacklist, stop_event=stop_event)
         if stop_event.is_set():
             return
         # Static SOCKS5 exits are re-read from their config file on every
@@ -193,12 +198,12 @@ def serve(args, stop_event):
                 exits = [exit for exit in exits if exit.country in allowed_countries]
             return exits
 
-        socks5_exits = load_socks5_exits() if args.socks5_exits is not None else []
+        socks5_exits = load_socks5_exits() if args.socks5_exits is not None and not intents else []
         socks5_ranked = scan_socks5(socks5_exits, os.environ.get('IPAPI_IS_KEY'), blacklist.active(time.time()),
                                     blacklist=blacklist, stop_event=stop_event) if socks5_exits else []
         if stop_event.is_set():
             return
-        if not ranked and not socks5_ranked:
+        if not intents and not ranked and not socks5_ranked:
             raise NoQualifiedExit('no qualified exit available')
         with ExitStack() as resources:
             router = GatewayRouter(bind, args.state_dir / 'routes.json')
@@ -206,6 +211,10 @@ def serve(args, stop_event):
             pool = GatewayPool(gateways, registry, os.environ.get('IPAPI_IS_KEY'), args.max_countries, router.publish,
                                max_exits=args.max_exits, max_exits_per_country=args.max_exits_per_country)
             resources.callback(pool.close)
+            manager = GatewayManager(pool, blacklist, fetcher=fetch,
+                                     socks5_loader=load_socks5_exits if args.socks5_exits is not None else None,
+                                     state_path=intent_path)
+            manager.restore(intents, stop_event=stop_event)
             # Both sources compete on the same score; the best exits win
             # regardless of kind, up to the total and per-country caps.
             merged = sorted([(candidate, measurement, 'vpngate') for candidate, measurement in ranked] +
@@ -215,7 +224,7 @@ def serve(args, stop_event):
                 if stop_event.is_set():
                     return
                 active = pool.routes()
-                if len(active) >= args.max_exits:
+                if args.max_exits and len(active) >= args.max_exits:
                     break
                 if measurement.exit_ip in {route.exit_ip for route in active.values()}:
                     continue
@@ -280,11 +289,8 @@ def serve(args, stop_event):
             if args.gateway_api_port:
                 try:
                     token = load_or_create_token(args.gateway_api_token_file)
-                    manager = GatewayManager(
-                        pool, blacklist, fetcher=fetch,
-                        socks5_loader=load_socks5_exits if args.socks5_exits is not None else None,
-                        subscription_provider=lambda: {
-                            client.email: render(client.email) for client in authorize()})
+                    manager.subscription_provider = lambda: {
+                        client.email: render(client.email) for client in authorize()}
                     gateway_api = gateway_api_server(args.gateway_api_port, token, manager)
                     gateway_api_thread = threading.Thread(target=gateway_api.serve_forever, daemon=True)
                 except (OSError, ValueError) as exc:

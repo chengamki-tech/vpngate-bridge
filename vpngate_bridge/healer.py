@@ -8,6 +8,7 @@ import time
 from .fetcher import fetch
 from .probe import ClassificationError, ProbeError, _curl
 from .scanner import scan, scan_socks5
+from .socks5 import vpngate_slot_country
 
 DAY = 86400
 WEEK = 7 * DAY
@@ -112,7 +113,7 @@ class Healer:
 
     @staticmethod
     def _country_of(exit_id):
-        return exit_id if len(exit_id) == 2 else exit_id.split('-', 1)[0].upper()
+        return vpngate_slot_country(exit_id) or exit_id.split('-', 1)[0].upper()
 
     def _replace_socks5(self, exit_id, country, dead, blocked, other_exits, now):
         if self.socks5_loader is None:
@@ -169,7 +170,8 @@ class Healer:
                 blocked = self.blacklist.active(now)
                 other_exits = [route.exit_ip for route in self.pool.routes().values()]
                 country = self._country_of(exit_id)
-                socks5 = (getattr(current, 'kind', 'vpngate') == 'socks5') if current is not None else len(exit_id) != 2
+                socks5 = ((getattr(current, 'kind', 'vpngate') == 'socks5') if current is not None
+                          else vpngate_slot_country(exit_id) is None)
                 if socks5:
                     self._replace_socks5(exit_id, country, current, blocked, other_exits, now)
                     continue
@@ -183,7 +185,7 @@ class Healer:
                 if country in selected:
                     candidate, _ = selected[country]
                     try:
-                        route = self.pool.replace(candidate, blocked, expected_absent=True)
+                        route = self.pool.replace(candidate, blocked, expected_absent=True, exit_id=exit_id)
                         self._reset(route, now)
                     except ProbeError as exc:
                         if not isinstance(exc, ClassificationError):

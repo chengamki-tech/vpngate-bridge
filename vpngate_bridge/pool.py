@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from .docker_gateway import DirectGateway
 from .probe import probe
 from .selection import score
-from .socks5 import SocksExit, is_exit_id, is_hostname, label_from_slug
+from .socks5 import SocksExit, is_exit_id, is_hostname, label_from_slug, vpngate_slot_country
 
 
 @dataclass(frozen=True)
@@ -38,16 +38,15 @@ class ActiveRoute:
 
 class GatewayPool:
     def __init__(self, gateways, ports, api_key, max_countries, publish, *, max_exits=None, max_exits_per_country=None):
-        if type(max_countries) is not int or max_countries < 1:
-            raise ValueError('max_countries must be positive')
+        # 0 means unlimited: operators choose countries and exit counts themselves.
         if max_exits is None:
             max_exits = max_countries
         if max_exits_per_country is None:
             max_exits_per_country = max_exits
-        if type(max_exits) is not int or max_exits < 1:
-            raise ValueError('max_exits must be positive')
-        if type(max_exits_per_country) is not int or max_exits_per_country < 1:
-            raise ValueError('max_exits_per_country must be positive')
+        for name, value in (('max_countries', max_countries), ('max_exits', max_exits),
+                            ('max_exits_per_country', max_exits_per_country)):
+            if type(value) is not int or value < 0:
+                raise ValueError(f'{name} must be zero (unlimited) or positive')
         self.gateways, self.ports, self.api_key = gateways, ports, api_key
         self.max_countries, self.publish = max_countries, publish
         self.max_exits, self.max_exits_per_country = max_exits, max_exits_per_country
@@ -101,16 +100,22 @@ class GatewayPool:
                     if not host_ip.is_global:
                         raise ValueError('SOCKS5 proxy host must be a public address or hostname')
             else:
-                exit_id, country = candidate.country, candidate.country
+                country = candidate.country
+                exit_id = exit_id or country
+                if vpngate_slot_country(exit_id) != country:
+                    raise ValueError('invalid VPNGate slot for this country')
             if expected_absent and exit_id in self._active:
                 raise ValueError('exit was concurrently activated')
             is_new = exit_id not in self._active
             if is_new:
-                if len(self._active) >= self.max_exits:
+                countries = {route.country for route, _ in self._active.values()}
+                if self.max_exits and len(self._active) >= self.max_exits:
                     raise ValueError('exit limit reached')
-                if sum(1 for route, _ in self._active.values() if route.country == country) >= self.max_exits_per_country:
+                if self.max_exits_per_country and sum(
+                        1 for route, _ in self._active.values() if route.country == country) >= self.max_exits_per_country:
                     raise ValueError('per-country exit limit reached')
-                if not socks5 and len({route.country for route, _ in self._active.values()}) >= self.max_countries:
+                if (not socks5 and self.max_countries and country not in countries
+                        and len(countries) >= self.max_countries):
                     raise ValueError('country limit reached')
             networks = tuple(ipaddress.ip_network(net) for net in blocked)
             if socks5:
@@ -154,7 +159,8 @@ class GatewayPool:
                     ip = ipaddress.ip_address(host)
                     if ip.version != 4 or not ip.is_private or ip.is_loopback or ip.is_link_local or not 1 <= int(port) <= 65535:
                         raise ValueError('invalid gateway endpoint')
-                    route = ActiveRoute(country, str(relay), str(exit_ip), str(ip), int(port), vless_port, hy2_port)
+                    route = ActiveRoute(country, str(relay), str(exit_ip), str(ip), int(port), vless_port, hy2_port,
+                                        exit_id=exit_id)
                 proposed = self.routes()
                 proposed[exit_id] = route
                 self._publish_vpngate(proposed)

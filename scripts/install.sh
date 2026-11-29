@@ -33,7 +33,8 @@ Usage: install.sh --domain DOMAIN [options]
   --cert FILE --key FILE use an existing certificate instead
   --self-signed          throwaway certificate, for testing only
   --countries US,JP      only scan these countries (default: all)
-  --max-countries N      active country cap (default 8)
+  --max-countries N      active country cap (default 0 = unlimited;
+                         the operator chooses how many countries/exits)
   --user NAME            first client to create if the panel has none (default user1)
   --panel-url URL        use an existing bridge-only 3x-ui panel
   --panel-user USER      ... and its username
@@ -85,8 +86,8 @@ fi
 if [ -n "$COUNTRIES" ] && ! [[ "$COUNTRIES" =~ ^[A-Za-z]{2}(,[A-Za-z]{2})*$ ]]; then
   die "--countries must look like US or US,JP"
 fi
-if [ -n "$MAX_COUNTRIES" ] && ! [[ "$MAX_COUNTRIES" =~ ^[1-9][0-9]*$ ]]; then
-  die "--max-countries must be a positive integer"
+if [ -n "$MAX_COUNTRIES" ] && ! [[ "$MAX_COUNTRIES" =~ ^(0|[1-9][0-9]*)$ ]]; then
+  die "--max-countries must be 0 (unlimited) or a positive integer"
 fi
 [[ "$FIRST_USER" =~ ^[!-~]{1,128}$ ]] || die "--user must be printable ASCII without spaces"
 if [ -n "$PANEL_URL_ARG" ] && { [ -z "$PANEL_USER_ARG" ] || [ -z "$PANEL_PASS_ARG" ]; }; then

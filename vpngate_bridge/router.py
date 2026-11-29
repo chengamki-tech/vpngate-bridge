@@ -4,13 +4,13 @@ import ipaddress
 import json
 import logging
 import os
-import re
 import subprocess
 import tempfile
 import threading
 from pathlib import Path
 
 from .bridge import Country
+from .socks5 import vpngate_slot_country
 
 
 class GatewayRouter:
@@ -53,13 +53,14 @@ class GatewayRouter:
 
     async def _countries(self):
         return [Country(code, self.host, self._servers[code].sockets[0].getsockname()[1],
-                        route.vless_port, route.hy2_port) for code, route in sorted(self._routes.items())]
+                        route.vless_port, route.hy2_port, route.country)
+                for code, route in sorted(self._routes.items())]
 
     async def _publish(self, routes):
         ports = dict(self._ports)
         for code, route in routes.items():
             address = ipaddress.ip_address(route.socks_host)
-            if (not re.fullmatch(r'[A-Z]{2}', code) or route.country != code or address.version != 4
+            if (vpngate_slot_country(code) != route.country or address.version != 4
                     or not address.is_private or address.is_unspecified or address.is_link_local
                     or any(type(port) is not int or not 1 <= port <= 65535
                            for port in (route.socks_port, route.vless_port, route.hy2_port))):
@@ -93,7 +94,7 @@ class GatewayRouter:
                 raise ValueError('recursive gateway route')
             manifest = {code: {'socks_host': self.host, 'socks_port': servers[code].sockets[0].getsockname()[1],
                                'vless_port': route.vless_port, 'hy2_port': route.hy2_port,
-                               'server_ip': route.server_ip, 'exit_ip': route.exit_ip}
+                               'server_ip': route.server_ip, 'exit_ip': route.exit_ip, 'country': route.country}
                         for code, route in sorted(routes.items())}
             self._write_manifest(manifest)
         except BaseException:

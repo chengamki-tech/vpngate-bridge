@@ -40,20 +40,22 @@ def socks_route(exit_id='us-wa-tukwila-01', host='proxy.example.com', exit_ip='8
 
 class FakePool:
     def __init__(self, route):
-        self.live = {route.country: route}
+        self.live = {route.exit_id: route}
         self.gateways = object()
         self.api_key = None
         self.events = []
     def routes(self): return dict(self.live)
-    def remove(self, country, *, expected=None):
-        assert self.live[country] == expected
-        self.events.append(('remove', country))
-        del self.live[country]
-    def replace(self, candidate, blocked, *, expected_absent=False):
-        assert expected_absent and candidate.country not in self.live
-        self.events.append(('replace', candidate.country))
-        route = ActiveRoute(candidate.country, candidate.ip, '1.0.0.1', '172.18.0.3', 1080, 20000, 20001)
-        self.live[candidate.country] = route
+    def remove(self, exit_id, *, expected=None):
+        assert self.live[exit_id] == expected
+        self.events.append(('remove', exit_id))
+        del self.live[exit_id]
+    def replace(self, candidate, blocked, *, expected_absent=False, exit_id=None):
+        slot = exit_id or candidate.country
+        assert expected_absent and slot not in self.live
+        self.events.append(('replace', slot))
+        route = ActiveRoute(candidate.country, candidate.ip, '1.0.0.1', '172.18.0.3', 1080, 20000, 20001,
+                            exit_id=slot)
+        self.live[slot] = route
         return route
 
 
@@ -89,6 +91,21 @@ class HealerTests(unittest.TestCase):
             self.assertEqual(pool.events, [('remove', 'JP'), ('replace', 'JP')])
             self.assertEqual((pool.live['JP'].vless_port, pool.live['JP'].hy2_port), (20000, 20001))
             self.assertEqual(set(blacklist.active(700)), {'8.8.4.0/24', '8.8.8.0/24'})
+            self.assertEqual(set(scanner.call_args.args[0]), {'JP'})
+
+    def test_a_second_vpngate_slot_is_refilled_as_vpngate_under_its_own_id(self):
+        with tempfile.TemporaryDirectory() as directory:
+            pool = FakePool(ActiveRoute('JP', '8.8.8.8', '8.8.4.4', '172.18.0.2', 1080, 20002, 20003,
+                                        exit_id='jp-vg-02'))
+            blacklist = Blacklist(Path(directory) / 'blacklist.sqlite')
+            candidate = Candidate('1.1.1.1', 'JP', 1, 1, 'x')
+            result = Measurement('JP', 'JP', '1.0.0.1', False, (100,)*3, 1, 1)
+            healer = Healer(pool, blacklist, Path(directory) / 'health.sqlite',
+                            fetcher=lambda: {'JP': [candidate]}, check=lambda _: False)
+            with patch('vpngate_bridge.healer.scan', return_value={'JP': (candidate, result)}) as scanner:
+                healer.tick(now=100)
+                healer.tick(now=700)
+            self.assertEqual(pool.events, [('remove', 'jp-vg-02'), ('replace', 'jp-vg-02')])
             self.assertEqual(set(scanner.call_args.args[0]), {'JP'})
 
     def test_success_resets_failures_and_pending_country_retries(self):

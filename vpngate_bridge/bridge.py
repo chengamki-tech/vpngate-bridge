@@ -5,7 +5,7 @@ import uuid
 from dataclasses import dataclass
 from pathlib import PurePosixPath
 
-from .socks5 import is_exit_id, is_hostname
+from .socks5 import is_exit_id, is_hostname, label_from_slug
 
 
 @dataclass(frozen=True)
@@ -36,15 +36,17 @@ class Exit:
 
 @dataclass(frozen=True)
 class Country:
+    """A routed VPNGate slot; code is its exit id (``JP``, ``jp-vg-02``)."""
     code: str
     socks_host: str
     socks_port: int
     vless_port: int
     hy2_port: int
+    country: str = None
 
     def as_exit(self):
-        return Exit(self.code, self.code, self.code, self.socks_host, self.socks_port,
-                    self.vless_port, self.hy2_port)
+        return Exit(self.code, self.country or self.code, label_from_slug(self.code), self.socks_host,
+                    self.socks_port, self.vless_port, self.hy2_port)
 
 
 def build_config(countries, clients, certificate_path, key_path, *, stats_port=10085):

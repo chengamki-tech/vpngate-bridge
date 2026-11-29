@@ -184,13 +184,27 @@ class ServiceTests(unittest.TestCase):
         loader = self.healer_cls.call_args.kwargs['socks5_loader']
         self.assertEqual([exit.exit_id for exit in loader()], ['us-wa-tukwila-01'])
 
-    def test_exit_limits_are_validated_before_startup(self):
-        for flag, value in (('--max-exits', '0'), ('--max-exits-per-country', '0'), ('--max-countries', '0')):
+    def test_negative_exit_limits_are_rejected_before_startup(self):
+        for flag in ('--max-exits', '--max-exits-per-country', '--max-countries'):
             args = parser().parse_args(['--state-dir', str(self.state), '--network', 'vgb-private',
                                         '--hostname', 'bridge.test', '--certificate', str(self.root / 'cert.pem'),
-                                        '--key', str(self.root / 'key.pem'), flag, value])
-            with self.subTest(flag=flag), self.assertRaisesRegex(ValueError, 'exit limits|country limit'):
+                                        '--key', str(self.root / 'key.pem'), flag, '-1'])
+            with self.subTest(flag=flag), self.assertRaisesRegex(ValueError, 'exit limits'):
                 serve(args, threading.Event())
+
+    def test_zero_exit_limits_mean_unlimited(self):
+        args = parser().parse_args(['--state-dir', str(self.state), '--network', 'vgb-private',
+                                    '--hostname', 'bridge.test', '--certificate', str(self.root / 'cert.pem'),
+                                    '--key', str(self.root / 'key.pem'), '--subscription-port', '0',
+                                    '--max-exits', '0', '--max-exits-per-country', '0', '--max-countries', '0'])
+        stop = threading.Event()
+        def tick():
+            if (self.state / 'access.json').exists():
+                stop.set()
+            return [self.client]
+        self.controller.tick.side_effect = tick
+        serve(args, stop)
+        self.assertTrue(self.stopped)
 
     def test_countries_filter_limits_scan_to_requested_countries(self):
         self.args = parser().parse_args(['--state-dir', str(self.state), '--network', 'vgb-private',

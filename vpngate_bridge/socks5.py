@@ -26,6 +26,28 @@ def is_exit_id(value):
         _COUNTRY.fullmatch(value) or _EXIT_ID.fullmatch(value))
 
 
+_VPNGATE_SLOT = re.compile(r'([a-z]{2})-vg-(\d{2,})')
+
+
+def vpngate_slot_id(country, number):
+    """Exit id of a country's n-th VPNGate slot: ``JP``, then ``jp-vg-02`` ...
+
+    The first slot keeps the bare country code so existing subscriptions and
+    port assignments of single-relay deployments stay unchanged.
+    """
+    if not _COUNTRY.fullmatch(country) or type(number) is not int or number < 1:
+        raise ValueError('invalid VPNGate slot')
+    return country if number == 1 else f'{country.lower()}-vg-{number:02d}'
+
+
+def vpngate_slot_country(exit_id):
+    """The country of a VPNGate slot id, or None for any other exit id."""
+    if isinstance(exit_id, str) and _COUNTRY.fullmatch(exit_id):
+        return exit_id
+    match = _VPNGATE_SLOT.fullmatch(exit_id) if isinstance(exit_id, str) else None
+    return match.group(1).upper() if match and int(match.group(2)) >= 2 else None
+
+
 def is_hostname(host):
     """A DNS name (one or more dot-separated labels), no trailing dot."""
     if not isinstance(host, str) or not host or len(host) > 253:

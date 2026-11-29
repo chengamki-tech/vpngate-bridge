@@ -35,7 +35,7 @@ Afterwards use `vgb`: `vgb status`, `vgb logs`, `vgb links` (subscription URLs, 
 Requires Linux, local Docker with `/dev/net/tun`, curl, Python 3.9+, and a dedicated Docker bridge network. Docker access is privileged. Build `docker build -f gateway/Dockerfile -t vpngate-gateway .`, create a network such as `docker network create vgb-private`, then run:
 
 ```sh
-python3 -m vpngate_bridge --network vgb-private --state-dir ./state --max-countries 8
+python3 -m vpngate_bridge --network vgb-private --state-dir ./state --max-countries 8  # 0 = unlimited
 ```
 
 This produces `state/scan-results.json` containing **candidates only**; it does not leave qualifying gateways running or publish subscriptions. Saved listener ports are not checked against unrelated host services. The scan may take a long time and uses third-party IP and speed-test services. [WhatsMyIP.now](https://whatsmyip.now/api) is the default keyless classification provider and documents 30 lookups per minute per source IP; set `IPAPI_IS_KEY` to use [ipapi.is](https://ipapi.is/developers.html) instead. Missing data, rate limits and provider errors reject candidates. IP classification is approximate.
