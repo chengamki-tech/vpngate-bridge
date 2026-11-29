@@ -66,5 +66,5 @@ vgb start
 
 ## 已知限制
 
-- 只支持目的地为 TCP 的流量（SOCKS CONNECT），UDP 目的地尚未实现。
+- VPNGate 出口支持 TCP 和 UDP 目的地；静态 SOCKS5 出口只支持 TCP。
 - 证书续期后会自动重启服务，重启会重新扫描节点，期间订阅会短暂不可用。
