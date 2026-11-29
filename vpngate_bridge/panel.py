@@ -83,8 +83,16 @@ class Panel:
             if len(payload) > 16 * 1024 * 1024:
                 raise ValueError('response too large')
             result = json.loads(payload)
-            if not isinstance(result, dict) or result.get('success') is not True:
+            if not isinstance(result, dict):
                 raise ValueError('panel request unsuccessful')
+            if result.get('success') is not True:
+                # The panel's own short message (e.g. a port conflict) names
+                # the problem; the request path is static and secret-free.
+                message = result.get('msg')
+                message = (''.join(ch for ch in message if ch.isprintable())[:120]
+                           if isinstance(message, str) else '')
+                raise PanelError(f'panel rejected {path.split("/")[-1]}'
+                                 + (f': {message}' if message else ''))
             return result
         except urllib.error.HTTPError as exc:
             raise PanelError(f'panel HTTP {exc.code}') from None

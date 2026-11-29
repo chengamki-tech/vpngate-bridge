@@ -28,9 +28,9 @@ class FakePanel:
 
 class SetupPanelTests(unittest.TestCase):
     def test_creates_one_disabled_management_inbound_on_a_free_port(self):
-        panel = FakePanel([{'id': 1, 'remark': 'old', 'enable': False, 'port': 62789}])
+        panel = FakePanel([{'id': 1, 'remark': 'old', 'enable': False, 'port': 23456}])
         self.assertEqual(setup_panel.ensure_inbound(panel), (9, True))
-        self.assertEqual(panel.added, [('vpngate-bridge', 62790)])
+        self.assertEqual(panel.added, [('vpngate-bridge', 23457)])
         self.assertEqual(setup_panel.ensure_inbound(panel), (9, False))
         self.assertEqual(len(panel.added), 1)
 

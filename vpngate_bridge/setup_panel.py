@@ -17,8 +17,13 @@ INBOUND_REMARK = 'vpngate-bridge'
 GIB = 1024 ** 3
 
 
-def _free_port(inbounds, preferred=62789):
-    used = {row['port'] for row in inbounds}
+# Disabled, so never bound; still kept clear of 3x-ui's own Xray API port
+# (62789) because the panel rejects duplicates of it.
+RESERVED_PORTS = {62789}
+
+
+def _free_port(inbounds, preferred=23456):
+    used = {row['port'] for row in inbounds} | RESERVED_PORTS
     for port in range(preferred, 65536):
         if port not in used:
             return port
