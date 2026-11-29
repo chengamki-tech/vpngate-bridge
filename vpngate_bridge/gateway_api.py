@@ -1,0 +1,526 @@
+"""Loopback management API for the bridge's gateways and exits.
+
+The panel (control plane) talks to this API; the bridge stays the
+executor. It binds loopback only, requires a Bearer token from a 0600
+file, and shares the live GatewayPool / blacklist / healer state of the
+running service -- it is a control surface on the live pool, never a
+second copy of it.
+
+Creating a gateway reuses the existing probe + score + blacklist
+(scanner.scan_ranked / scanner.scan_socks5, pool.replace); no endpoint
+accepts a raw IP as an exit, so probing can never be bypassed. When no
+candidate qualifies, POST /gateways answers 409 and creates nothing.
+"""
+import hashlib
+import hmac
+import json
+import logging
+import os
+import re
+import secrets
+import stat
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import unquote
+
+from .fetcher import fetch
+from .probe import ClassificationError, ProbeError
+from .scanner import scan_ranked, scan_socks5
+from .selection import score
+
+DEFAULT_PORT = 8091
+DEFAULT_TOKEN_FILE = '/etc/vpngate-bridge/gateway-api.token'
+DEFAULT_EXITS_PER_COUNTRY = 4
+MAX_BODY_BYTES = 64 * 1024
+_COUNTRY = re.compile(r'[A-Z]{2}')
+_SOURCES = ('vpngate', 'socks5')
+
+
+class ApiError(Exception):
+    """An error the API reports to the caller as JSON."""
+
+    def __init__(self, status, error, detail=None):
+        super().__init__(error)
+        self.status = status
+        self.error = error
+        self.detail = detail
+
+
+class _ActivationFailed(Exception):
+    """One candidate could not be activated; the reason decides the reply."""
+
+    def __init__(self, reason):
+        super().__init__(reason)
+        self.reason = reason
+
+
+def load_or_create_token(path):
+    """Read the Bearer token from a 0600 file, creating it if missing.
+
+    The value is a secret: it is never logged and never appears in a
+    response. A file with group/other permissions is refused.
+    """
+    path = Path(path)
+    if path.exists():
+        if path.is_symlink() or not path.is_file():
+            raise ValueError('gateway API token must be a regular file')
+        if stat.S_IMODE(os.stat(path).st_mode) & 0o077:
+            raise ValueError('gateway API token file must not be group- or world-accessible')
+        try:
+            token = path.read_text(encoding='ascii').strip()
+        except (OSError, UnicodeError) as exc:
+            raise ValueError('gateway API token file is unreadable') from exc
+        if not token:
+            raise ValueError('gateway API token file is empty')
+        return token
+    token = secrets.token_urlsafe(32)
+    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(descriptor, 'w', encoding='ascii') as output:
+        output.write(token + '\n')
+        output.flush()
+        os.fsync(output.fileno())
+    return token
+
+
+def _normalize_country(value):
+    if not isinstance(value, str):
+        raise ApiError(400, 'invalid_country')
+    country = value.strip().upper()
+    if not _COUNTRY.fullmatch(country):
+        raise ApiError(400, 'invalid_country')
+    return country
+
+
+def _normalize_sources(value):
+    if isinstance(value, str):
+        value = [value]
+    if not isinstance(value, list) or not value:
+        raise ApiError(400, 'invalid_sources')
+    if len(value) == 1 and value[0] == 'both':
+        return {'vpngate', 'socks5'}
+    sources = set()
+    for item in value:
+        if item not in _SOURCES:
+            raise ApiError(400, 'invalid_sources')
+        sources.add(item)
+    return sources
+
+
+def _normalize_count(value, limit):
+    if type(value) is not int or not 1 <= value <= limit:
+        raise ApiError(400, 'invalid_count')
+    return value
+
+
+def _latency_ms(measurement):
+    if measurement is None or not measurement.latencies_ms:
+        return None
+    return round(sum(measurement.latencies_ms) / len(measurement.latencies_ms), 1)
+
+
+class GatewayManager:
+    """Gateway intent and exit state on top of the live GatewayPool."""
+
+    def __init__(self, pool, blacklist, *, fetcher=None, socks5_loader=None,
+                 subscription_provider=None):
+        self.pool, self.blacklist = pool, blacklist
+        self.fetcher = fetch if fetcher is None else fetcher
+        self.socks5_loader = socks5_loader
+        self.subscription_provider = subscription_provider
+        self._lock = threading.RLock()
+        self._intents = {}
+        self._measurements = {}
+        self._disabled = {}
+
+    # -- serialisation -------------------------------------------------
+
+    def _exit_json(self, route, status, measurement=None):
+        if measurement is None:
+            measurement = self._measurements.get(route.exit_id)
+        return {
+            'exitId': route.exit_id,
+            'kind': route.kind,
+            'label': route.label,
+            'country': route.country,
+            'region': route.region,
+            'city': route.city,
+            'exitIp': route.exit_ip,
+            'vlessPort': route.vless_port,
+            'hy2Port': route.hy2_port,
+            'status': status,
+            'latencyMs': _latency_ms(measurement),
+            'speedBps': measurement.speed_bps if measurement is not None else None,
+            'hosting': measurement.hosting if measurement is not None else None,
+        }
+
+    def _country_routes(self, country):
+        return {exit_id: route for exit_id, route in self.pool.routes().items()
+                if route.country == country}
+
+    def _gateway_countries(self):
+        countries = {route.country for route in self.pool.routes().values()}
+        countries.update(record['country'] for record in self._disabled.values())
+        countries.update(self._intents)
+        return sorted(countries)
+
+    def _gateway_json(self, country):
+        routes = self._country_routes(country)
+        exits = [self._exit_json(route, 'active')
+                 for _, route in sorted(routes.items())]
+        for exit_id, record in sorted(self._disabled.items()):
+            if record['country'] == country:
+                exits.append(self._exit_json(record['route'], 'disabled',
+                                             record.get('measurement')))
+        intent = self._intents.get(country)
+        if intent is not None:
+            sources, target = intent['sources'], intent['target_count']
+        else:
+            sources = sorted({route.kind for route in routes.values()})
+            target = len(exits)
+        return {'country': country, 'sources': sources, 'targetCount': target,
+                'exits': exits}
+
+    # -- candidate sources (existing probe + score, never relaxed) -----
+
+    def _scan_vpngate(self, country, blocked, exclude_ips):
+        try:
+            grouped = self.fetcher()
+        except Exception as exc:
+            raise ApiError(503, 'exit_source_unavailable') from exc
+        candidates = grouped.get(country, [])
+        if not candidates:
+            return []
+        return scan_ranked({country: candidates}, self.pool.gateways,
+                           self.pool.api_key, blocked, exclude_exits=exclude_ips,
+                           blacklist=self.blacklist)
+
+    def _scan_socks5(self, country, blocked, exclude_ips, exclude_ids=()):
+        if self.socks5_loader is None:
+            return []
+        try:
+            exits = [exit for exit in self.socks5_loader()
+                     if exit.country == country and exit.exit_id not in exclude_ids]
+        except Exception as exc:
+            raise ApiError(503, 'exit_source_unavailable') from exc
+        if not exits:
+            return []
+        return scan_socks5(exits, self.pool.api_key, blocked,
+                           exclude_exits=exclude_ips, blacklist=self.blacklist)
+
+    def _try_activate(self, candidate, kind, blocked, *, exit_id=None):
+        """Activate one scanned candidate; None when it does not qualify."""
+        try:
+            if kind == 'socks5':
+                return self.pool.replace(candidate, blocked, exit_id=exit_id)
+            return self.pool.replace(candidate, blocked)
+        except ProbeError as exc:
+            if not isinstance(exc, ClassificationError):
+                dead = candidate.hint_exit_ip if kind == 'socks5' else candidate.ip
+                if dead:
+                    try:
+                        self.blacklist.add(dead, 'gateway API activation failed',
+                                           time.time())
+                    except ValueError:
+                        pass
+            return None
+        except ValueError as exc:
+            if 'limit' in str(exc):
+                raise _ActivationFailed('limit') from exc
+            return None
+
+    def _activate_standby(self, country, slot_exit_id, kind, region, blocked):
+        """Activate the best same-country standby under a stable slot id.
+
+        The replacement keeps the dead exit's id and ports (the
+        PortRegistry pair belongs to the slot), preferring a standby from
+        the same region. Returns the new route, or None when no standby
+        qualifies.
+        """
+        active = self.pool.routes()
+        exclude_ips = [route.exit_ip for route in active.values()]
+        exclude_ids = set(active) | set(self._disabled)
+        if kind == 'socks5':
+            ranked = self._scan_socks5(country, blocked, exclude_ips, exclude_ids)
+            ranked.sort(key=lambda item: (item[0].region != region,
+                                          -(score(item[1]) or 0)))
+            for candidate, measurement in ranked:
+                try:
+                    route = self._try_activate(candidate, kind, blocked,
+                                               exit_id=slot_exit_id)
+                except _ActivationFailed:
+                    return None
+                if route is not None:
+                    self._measurements[slot_exit_id] = measurement
+                    return route
+            return None
+        ranked = self._scan_vpngate(country, blocked, exclude_ips)
+        for candidate, measurement in ranked:
+            try:
+                route = self._try_activate(candidate, kind, blocked)
+            except _ActivationFailed:
+                return None
+            if route is not None:
+                self._measurements[slot_exit_id] = measurement
+                return route
+        return None
+
+    # -- endpoints ------------------------------------------------------
+
+    def list_gateways(self):
+        with self._lock:
+            return {'gateways': [self._gateway_json(country)
+                                 for country in self._gateway_countries()]}
+
+    def get_gateway(self, country):
+        country = _normalize_country(country)
+        with self._lock:
+            if country not in self._gateway_countries():
+                raise ApiError(404, 'gateway_not_found', {'country': country})
+            return self._gateway_json(country)
+
+    def create_gateway(self, country, sources, count):
+        country = _normalize_country(country)
+        sources = _normalize_sources(sources)
+        count = _normalize_count(count, self.pool.max_exits_per_country)
+        with self._lock:
+            if self._country_routes(country) or country in self._intents:
+                raise ApiError(409, 'gateway_exists', {'country': country})
+            blocked = self.blacklist.active(time.time())
+            active_ips = [route.exit_ip for route in self.pool.routes().values()]
+            ranked = []
+            if 'vpngate' in sources:
+                ranked.extend((score(measurement) or 0, 'vpngate', candidate, measurement)
+                              for candidate, measurement
+                              in self._scan_vpngate(country, blocked, active_ips))
+            if 'socks5' in sources:
+                ranked.extend((score(measurement) or 0, 'socks5', exit, measurement)
+                              for exit, measurement
+                              in self._scan_socks5(country, blocked, active_ips))
+            ranked.sort(key=lambda item: -item[0])
+            activated, limit_hit = [], False
+            for _, kind, candidate, measurement in ranked:
+                if len(activated) >= count:
+                    break
+                try:
+                    route = self._try_activate(candidate, kind, blocked)
+                except _ActivationFailed:
+                    limit_hit = True
+                    break
+                if route is not None:
+                    self._measurements[route.exit_id] = measurement
+                    activated.append(route)
+            if not activated:
+                if limit_hit:
+                    raise ApiError(409, 'exit_limit_reached', {'country': country})
+                raise ApiError(409, 'no_qualified_exit', {'country': country})
+            self._intents[country] = {'sources': sorted(sources),
+                                      'target_count': count}
+            return self._gateway_json(country)
+
+    def delete_gateway(self, country):
+        country = _normalize_country(country)
+        with self._lock:
+            routes = self._country_routes(country)
+            disabled = [exit_id for exit_id, record in self._disabled.items()
+                        if record['country'] == country]
+            if not routes and not disabled and country not in self._intents:
+                raise ApiError(404, 'gateway_not_found', {'country': country})
+            removed = []
+            for exit_id in sorted(routes):
+                if self.pool.remove(exit_id):
+                    removed.append(exit_id)
+                    self._measurements.pop(exit_id, None)
+            for exit_id in disabled:
+                del self._disabled[exit_id]
+                self._measurements.pop(exit_id, None)
+            self._intents.pop(country, None)
+            return {'country': country, 'removed': removed}
+
+    def swap_exit(self, country, exit_id):
+        country = _normalize_country(country)
+        with self._lock:
+            route = self.pool.routes().get(exit_id)
+            if route is None or route.country != country:
+                raise ApiError(404, 'exit_not_found',
+                               {'country': country, 'exitId': exit_id})
+            blocked = self.blacklist.active(time.time())
+            replacement = self._activate_standby(country, exit_id, route.kind,
+                                                 route.region, blocked)
+            if replacement is None:
+                raise ApiError(409, 'no_standby',
+                               {'country': country, 'exitId': exit_id})
+            return self._exit_json(replacement, 'active')
+
+    def set_exit_enabled(self, country, exit_id, enable):
+        country = _normalize_country(country)
+        if type(enable) is not bool:
+            raise ApiError(400, 'invalid_enable')
+        with self._lock:
+            routes = self.pool.routes()
+            if enable:
+                route = routes.get(exit_id)
+                if route is not None and route.country == country:
+                    return self._exit_json(route, 'active')
+                record = self._disabled.get(exit_id)
+                if record is None or record['country'] != country:
+                    raise ApiError(404, 'exit_not_found',
+                                   {'country': country, 'exitId': exit_id})
+                blocked = self.blacklist.active(time.time())
+                route = None
+                if record['kind'] == 'socks5' and self.socks5_loader is not None:
+                    try:
+                        same = [exit for exit in self.socks5_loader()
+                                if exit.exit_id == exit_id]
+                    except Exception as exc:
+                        raise ApiError(503, 'exit_source_unavailable') from exc
+                    if same:
+                        try:
+                            route = self._try_activate(same[0], 'socks5', blocked)
+                        except _ActivationFailed as exc:
+                            raise ApiError(409, 'exit_limit_reached',
+                                           {'country': country}) from exc
+                        if route is not None:
+                            self._measurements[exit_id] = record.get('measurement')
+                if route is None:
+                    route = self._activate_standby(country, exit_id, record['kind'],
+                                                   record['route'].region, blocked)
+                if route is None:
+                    raise ApiError(409, 'no_qualified_exit',
+                                   {'country': country, 'exitId': exit_id})
+                del self._disabled[exit_id]
+                return self._exit_json(route, 'active')
+            route = routes.get(exit_id)
+            if route is None or route.country != country:
+                record = self._disabled.get(exit_id)
+                if record is not None and record['country'] == country:
+                    return self._exit_json(record['route'], 'disabled',
+                                           record.get('measurement'))
+                raise ApiError(404, 'exit_not_found',
+                               {'country': country, 'exitId': exit_id})
+            self.pool.remove(exit_id)
+            self._disabled[exit_id] = {'route': route,
+                                       'measurement': self._measurements.get(exit_id),
+                                       'country': country, 'kind': route.kind}
+            return self._exit_json(route, 'disabled')
+
+    def subscription_content(self):
+        if self.subscription_provider is None:
+            raise ApiError(503, 'subscription_unavailable')
+        try:
+            content = self.subscription_provider()
+        except Exception as exc:
+            raise ApiError(503, 'subscription_unavailable') from exc
+        if not isinstance(content, dict):
+            raise ApiError(503, 'subscription_unavailable')
+        return {'subscriptions': content}
+
+
+def gateway_api_server(port, token, manager):
+    """Loopback-only management API server; token is never logged."""
+    if type(port) is not int or not 0 <= port <= 65535:
+        raise ValueError('invalid gateway API port')
+    if not isinstance(token, str) or not token:
+        raise ValueError('gateway API token required')
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass  # Requests carry a bearer token.
+
+        def _respond(self, status, payload):
+            body = json.dumps(payload).encode('utf-8')
+            self.send_response(status)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', str(len(body)))
+            self.send_header('Cache-Control', 'no-store')
+            self.send_header('X-Content-Type-Options', 'nosniff')
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _error(self, status, error, detail=None):
+            payload = {'error': error}
+            if detail:
+                payload.update(detail)
+            self._respond(status, payload)
+
+        def _authorized(self):
+            header = self.headers.get('Authorization', '')
+            if not header.startswith('Bearer '):
+                return False
+            return hmac.compare_digest(header[len('Bearer '):], token)
+
+        def _read_json(self):
+            try:
+                length = int(self.headers.get('Content-Length') or 0)
+            except ValueError:
+                raise ApiError(400, 'invalid_body')
+            if length < 0 or length > MAX_BODY_BYTES:
+                raise ApiError(400, 'invalid_body')
+            raw = self.rfile.read(length) if length else b''
+            if not raw:
+                return {}
+            try:
+                body = json.loads(raw.decode('utf-8'))
+            except (ValueError, UnicodeError) as exc:
+                raise ApiError(400, 'invalid_body') from exc
+            if not isinstance(body, dict):
+                raise ApiError(400, 'invalid_body')
+            return body
+
+        def _dispatch(self):
+            if self.path == '/health':
+                return 200, {'status': 'ok'}
+            if not self._authorized():
+                return 401, {'error': 'unauthorized'}
+            match = re.fullmatch(r'/gateways/([A-Za-z]{2})/exits/([^/]+)/swap', self.path)
+            if self.command == 'POST' and match is not None:
+                self._read_json()
+                return 200, manager.swap_exit(match.group(1), unquote(match.group(2)))
+            match = re.fullmatch(r'/gateways/([A-Za-z]{2})/exits/([^/]+)/enable', self.path)
+            if self.command == 'POST' and match is not None:
+                body = self._read_json()
+                if 'enable' not in body:
+                    raise ApiError(400, 'invalid_enable')
+                return 200, manager.set_exit_enabled(match.group(1),
+                                                     unquote(match.group(2)),
+                                                     body['enable'])
+            match = re.fullmatch(r'/gateways/([A-Za-z]{2})', self.path)
+            if match is not None:
+                if self.command == 'GET':
+                    return 200, manager.get_gateway(match.group(1))
+                if self.command == 'DELETE':
+                    return 200, manager.delete_gateway(match.group(1))
+            if self.path == '/gateways' and self.command == 'GET':
+                return 200, manager.list_gateways()
+            if self.path == '/gateways' and self.command == 'POST':
+                body = self._read_json()
+                if 'country' not in body:
+                    raise ApiError(400, 'invalid_country')
+                return 201, manager.create_gateway(
+                    body['country'], body.get('sources', 'both'),
+                    body.get('count', DEFAULT_EXITS_PER_COUNTRY))
+            if self.path == '/subscription' and self.command == 'GET':
+                return 200, manager.subscription_content()
+            return 404, {'error': 'not_found'}
+
+        def _handle(self):
+            try:
+                status, payload = self._dispatch()
+            except ApiError as exc:
+                payload = {'error': exc.error}
+                if exc.detail:
+                    payload.update(exc.detail)
+                self._respond(exc.status, payload)
+                return
+            except Exception:
+                logging.exception('gateway API request failed')
+                self._respond(500, {'error': 'internal_error'})
+                return
+            self._respond(status, payload)
+
+        do_GET = _handle
+        do_POST = _handle
+        do_DELETE = _handle
+
+    return ThreadingHTTPServer(('127.0.0.1', port), Handler)

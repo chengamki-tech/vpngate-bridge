@@ -21,6 +21,9 @@ from pathlib import Path
 from .bridge import Exit
 from .docker_gateway import DockerGateway, GatewayError, _docker
 from .fetcher import fetch
+from .gateway_api import (DEFAULT_PORT as GATEWAY_API_PORT,
+                          DEFAULT_TOKEN_FILE as GATEWAY_API_TOKEN_FILE,
+                          GatewayManager, gateway_api_server, load_or_create_token)
 from .healer import Healer
 from .meter import CounterLedger, MeterError
 from .panel import Panel, PanelError
@@ -46,6 +49,10 @@ def parser():
     command.add_argument('--key', required=True, type=Path)
     command.add_argument('--listen', default='0.0.0.0', type=ipaddress.IPv4Address)
     command.add_argument('--subscription-port', default=8080, type=int)
+    command.add_argument('--gateway-api-port', default=GATEWAY_API_PORT, type=int,
+                         help='loopback-only Bridge management API port (0 disables it)')
+    command.add_argument('--gateway-api-token-file', default=GATEWAY_API_TOKEN_FILE, type=Path,
+                         help='0600 Bearer token file for the management API')
     command.add_argument('--stats-port', default=10085, type=int)
     command.add_argument('--first-port', default=20000, type=int)
     command.add_argument('--last-port', default=60000, type=int)
@@ -96,8 +103,10 @@ def serve(args, stop_event):
     if sys.platform != 'linux':
         raise RuntimeError('the service requires a Linux host with local Docker')
     if (not 0 <= args.subscription_port <= 65535 or not 1 <= args.stats_port <= 65535
+            or not 0 <= args.gateway_api_port <= 65535
             or args.subscription_port == args.stats_port or args.max_countries < 1
-            or args.max_exits < 1 or args.max_exits_per_country < 1):
+            or args.max_exits < 1 or args.max_exits_per_country < 1
+            or args.gateway_api_port in (args.subscription_port, args.stats_port)):
         raise ValueError('invalid listener ports or exit limits')
     args.state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     if args.state_dir.is_symlink() or stat.S_IMODE(args.state_dir.stat().st_mode) & 0o077:
@@ -237,11 +246,32 @@ def serve(args, stop_event):
 
             http = subscription_server(args.subscription_port, secret, authorize, render)
             http_thread = threading.Thread(target=http.serve_forever, daemon=True)
+            gateway_api = gateway_api_thread = None
+            if args.gateway_api_port:
+                try:
+                    token = load_or_create_token(args.gateway_api_token_file)
+                    manager = GatewayManager(
+                        pool, blacklist, fetcher=fetch,
+                        socks5_loader=load_socks5_exits if args.socks5_exits is not None else None,
+                        subscription_provider=lambda: {
+                            client.email: render(client.email) for client in authorize()})
+                    gateway_api = gateway_api_server(args.gateway_api_port, token, manager)
+                    gateway_api_thread = threading.Thread(target=gateway_api.serve_forever, daemon=True)
+                except (OSError, ValueError) as exc:
+                    # The management API is a control surface, not the data
+                    # plane: a missing token directory must not stop
+                    # subscriptions. The panel simply has nothing to call.
+                    logging.warning('gateway management API unavailable (%s); continuing without it',
+                                    type(exc).__name__)
             healer = Healer(pool, blacklist, args.state_dir / 'health.sqlite3',
                             socks5_loader=load_socks5_exits if args.socks5_exits is not None else None)
             healer_thread = threading.Thread(target=healer.run, args=(stop_event,), daemon=True)
             try:
                 http_thread.start()
+                if gateway_api_thread is not None:
+                    gateway_api_thread.start()
+                    logging.info('gateway management API listening on 127.0.0.1:%d',
+                                 gateway_api.server_port)
                 healer_thread.start()
                 while not stop_event.is_set():
                     try:
@@ -287,6 +317,11 @@ def serve(args, stop_event):
                     http.shutdown()
                     http_thread.join()
                 http.server_close()
+                if gateway_api_thread is not None and gateway_api_thread.is_alive():
+                    gateway_api.shutdown()
+                    gateway_api_thread.join()
+                if gateway_api is not None:
+                    gateway_api.server_close()
                 if healer_thread.is_alive():
                     healer_thread.join()
 

@@ -43,6 +43,39 @@ Initial discovery probes the live list serially and may take several minutes. If
 
 Pass `--socks5-exits /etc/vpngate-bridge/socks5-exits.json` to activate static SOCKS5 proxies as exits alongside VPNGate relays. The file must be a regular file at mode 0600 holding a JSON list of `{id, country, region, city, proxy_url, hint_exit_ip}` records; `id` is a slug such as `us-wa-tukwila-01`, `proxy_url` is a `socks5h://user:pass@host:port` URL, and `hint_exit_ip` is the last known exit IP (optional, used for blacklist eligibility). Static exits are probed like relays (country, hosting, latency, speed) with uptime always zero, compete on the same score, and appear in every client's subscription with location labels derived from the slug (`us-wa-tukwila-01` → `US-WA-Tukwila-01`). `--countries` filters static exits too. `--max-exits` (default 10) caps the total active exits and `--max-exits-per-country` (default 8) caps exits per country; the VPNGate country cap (`--max-countries`, default 8) still applies. A replacement keeps the dead exit's id and public ports. The healer re-reads the config file on every replacement, so editing it takes effect without restarting the service; adding a brand-new exit id still requires a restart. Build the config from a ur.io pool export with `python3 scripts/build_socks5_exits.py --input us-pool.jsonl --output /etc/vpngate-bridge/socks5-exits.json` — it drops cloud-ASN records and writes the file at mode 0600. Without the flag the service behaves exactly as before. Do not publish the config file: it contains proxy credentials.
 
+## Gateway management API
+
+The service also exposes a small management API for the 3x-ui panel
+(control plane) on loopback only, `127.0.0.1:8091` by default
+(`--gateway-api-port`, `0` disables it; `--gateway-api-token-file`
+defaults to `/etc/vpngate-bridge/gateway-api.token`, created at mode
+0600 on first start). It is never added to nginx and never exposed
+publicly. Every endpoint except `GET /health` requires
+`Authorization: Bearer <token>`; a missing or wrong token answers 401.
+
+- `GET /health` — liveness, `{"status": "ok"}`.
+- `GET /gateways` — every country gateway with its exits (id, kind,
+  label, region/city, exit IP, VLESS/Hysteria2 ports, status, last
+  measured latency/speed/hosting).
+- `POST /gateways {"country", "sources", "count"}` — build a gateway
+  for a country (`sources`: `vpngate`, `socks5`, or `both`; `count`
+  defaults to 4). Candidates are picked and probed with the existing
+  probe + score + blacklist; if none qualifies it answers 409
+  `no_qualified_exit` and creates nothing — never an empty gateway.
+- `GET /gateways/{country}` / `DELETE /gateways/{country}` — inspect or
+  take a country's gateway offline (gateways stopped, ports released).
+- `POST /gateways/{country}/exits/{exitId}/swap` — replace an exit with
+  a same-country standby (same region preferred); the replacement keeps
+  the dead exit's id and ports, so subscription links do not change.
+  409 `no_standby` when no standby qualifies.
+- `POST /gateways/{country}/exits/{exitId}/enable {"enable": bool}` —
+  disable or re-enable one exit.
+- `GET /subscription` — the currently rendered per-client subscription
+  contents (the same base64 link lists the subscription endpoint
+  serves). The API never accepts a raw IP as an exit: probing cannot be
+  bypassed, and the healer's 10-minute check / 2-consecutive-failures
+  rule is unchanged.
+
 ## Deployment templates
 
 The systemd unit assumes a checkout at `/opt/vpngate-bridge`, state at `/var/lib/vpngate-bridge`, and a dedicated `vgb-private` Docker network. Replace the example domain and TLS paths. Copy the environment example to `/etc/vpngate-bridge/panel.env`, fill its values, and restrict it to mode 0600. The unit must have a PATH containing docker, curl, ip and grpcurl.
