@@ -12,7 +12,7 @@ def _panel_clients(panel):
     return {client.email: client for client in panel.clients()}
 
 
-# 3x-ui-vpg ignores pushed totals older than 24h; a lower panel value after
+# the GateRoute panel ignores pushed totals older than 24h; a lower panel value after
 # a longer gap may be staleness, so it is never taken for an operator reset.
 RESET_TRUST_SECONDS = 23 * 3600
 

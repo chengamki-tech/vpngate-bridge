@@ -11,7 +11,7 @@ HOUR = 3600
 
 
 class FakePanel:
-    """3x-ui-vpg overlay semantics: shows the last push; a reset deletes it."""
+    """the GateRoute panel overlay semantics: shows the last push; a reset deletes it."""
 
     def __init__(self):
         self.shown = {'alice': (0, 0)}
