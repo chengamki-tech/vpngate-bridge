@@ -119,6 +119,27 @@ class MultiVpngateTests(unittest.TestCase):
         self.assertEqual(self.pool.routes(), {})
         self.assertEqual(json.loads(intent_path.read_text()), intents)
 
+    def test_background_restore_does_not_block_and_shutdown_cancels_it(self):
+        intent_path = Path(self.tmp.name) / 'gateways.json'
+        intent_path.write_text(json.dumps({'JP': {'sources': ['vpngate'], 'target_count': 1}}))
+        intents = GatewayManager.load_intents(intent_path)
+        scanning, stop = threading.Event(), threading.Event()
+
+        def slow_scan(*args, **kwargs):
+            scanning.set()
+            kwargs['stop_event'].wait(30)  # every candidate fails slowly
+            return []
+
+        with patch('vpngate_bridge.gateway_api.scan_ranked', side_effect=slow_scan):
+            thread = self.manager.restore_in_background(intents, stop_event=stop)
+            self.assertTrue(scanning.wait(5))
+            self.assertTrue(thread.is_alive())  # the caller got control back while JP is still scanning
+            self.assertEqual(self.pool.routes(), {})
+            self.manager.cancel_pending()
+            thread.join(5)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(json.loads(intent_path.read_text()), intents)  # the intent survives for the next start
+
 
 class Echo(socketserver.BaseRequestHandler):
     def handle(self):

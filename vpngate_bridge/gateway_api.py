@@ -195,6 +195,25 @@ class GatewayManager:
                     self._intents[country] = dict(intent)
                     self._save_intents()
 
+    def restore_in_background(self, intents, *, stop_event=None):
+        """Run restore() on its own thread. Each country is scanned serially and a
+        country whose candidates all fail can take many minutes, so the service
+        must not wait for it before serving the exits it already has."""
+        def run():
+            try:
+                self.restore(intents, stop_event=stop_event)
+            except Exception:
+                logging.exception('restoring saved gateways failed')
+        thread = threading.Thread(target=run, daemon=True, name='gateway-restore')
+        thread.start()
+        return thread
+
+    def cancel_pending(self):
+        """Ask every gateway that is still being built to stop (service shutdown)."""
+        with self._state:
+            for cancel in self._creating.values():
+                cancel.set()
+
     def _save_intents(self):
         if self.state_path is None:
             return

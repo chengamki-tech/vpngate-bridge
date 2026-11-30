@@ -280,6 +280,51 @@ class ServiceTests(unittest.TestCase):
             serve(self.args, stop)
         self.assertIn('US-WA-Tukwila-01-VLESS', content[0])
 
+    def test_a_saved_gateway_that_cannot_qualify_does_not_hold_back_the_other_exits(self):
+        # Regression: restoring a saved gateway ran before the service came up, so a
+        # country whose candidates all fail slowly kept every other exit offline.
+        config_path = self.root / 'socks5-exits.json'
+        config_path.write_text(json.dumps([{'id': 'us-wa-tukwila-01', 'country': 'US', 'region': 'WA',
+                                            'city': 'tukwila',
+                                            'proxy_url': 'socks5h://user:pass@proxy.example.com:1080',
+                                            'hint_exit_ip': '1.0.0.1'}]))
+        os.chmod(config_path, 0o600)
+        self.state.mkdir(mode=0o700, parents=True, exist_ok=True)
+        (self.state / 'gateways.json').write_text(json.dumps(
+            {'JP': {'sources': ['vpngate'], 'target_count': 1}}))
+        self.args = parser().parse_args(['--state-dir', str(self.state), '--network', 'vgb-private',
+                                        '--hostname', 'bridge.test', '--certificate', str(self.root / 'cert.pem'),
+                                        '--key', str(self.root / 'key.pem'), '--subscription-port', '0',
+                                        '--countries', 'US', '--socks5-exits', str(config_path)])
+        self.fake_router_follows_publish()
+        us_measurement = Measurement('US', 'US', '1.0.0.1', False, (100,)*3, 100, 0)
+        socks_exit = SocksExit('us-wa-tukwila-01', 'US', 'WA', 'tukwila', 'proxy.example.com', 1080,
+                               'user', 'pass', '1.0.0.1')
+        stop, jp_scanning, served = threading.Event(), threading.Event(), []
+        owner = threading.current_thread()
+
+        def jp_scan(*args, **kwargs):
+            jp_scanning.set()
+            kwargs['stop_event'].wait(60)  # every JP candidate fails slowly
+            return []
+
+        def tick():
+            access = self.state / 'access.json'
+            if threading.current_thread() is owner and access.exists():
+                served.append(jp_scanning.is_set())
+                stop.set()
+            return [self.client]
+        self.controller.tick.side_effect = tick
+        started = time.monotonic()
+        with patch('vpngate_bridge.service.scan_socks5', return_value=[(socks_exit, us_measurement)]), \
+                patch('vpngate_bridge.gateway_api.scan_ranked', side_effect=jp_scan), \
+                patch('vpngate_bridge.pool.probe', return_value=us_measurement):
+            serve(self.args, stop)
+        self.assertEqual(served, [True])  # the US exit was served while JP was still scanning
+        self.assertLess(time.monotonic() - started, 30)  # and shutdown cancelled the JP scan
+        self.assertEqual(json.loads((self.state / 'gateways.json').read_text()),
+                         {'JP': {'sources': ['vpngate'], 'target_count': 1}})
+
     def test_countries_flag_limits_startup_but_the_pool_keeps_every_country(self):
         # --countries picks what starts automatically; a JP gateway created later in
         # the panel (and the healer) must still find JP exits in the pool.

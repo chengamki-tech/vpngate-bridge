@@ -228,7 +228,12 @@ def serve(args, stop_event):
                                      socks5_loader=load_socks5_exits if args.socks5_exits is not None else None,
                                      state_path=intent_path, socks5_path=args.socks5_exits)
             manager.source_status = vpngate_list.status
-            manager.restore(intents, stop_event=stop_event)
+            # Saved gateways are rebuilt in the background: a country whose
+            # candidates all fail can take many minutes and must not hold back
+            # the exits (and the admin API) the service already has.
+            restore_thread = manager.restore_in_background(intents, stop_event=stop_event)
+            resources.callback(lambda: (stop_event.set(), manager.cancel_pending(),
+                                        restore_thread.join(60)))
             # Both sources compete on the same score; the best exits win
             # regardless of kind, up to the total and per-country caps.
             merged = sorted([(candidate, measurement, 'vpngate') for candidate, measurement in ranked] +
@@ -259,6 +264,11 @@ def serve(args, stop_event):
                         dead = candidate.ip if kind == 'vpngate' else candidate.hint_exit_ip
                         if dead:
                             blacklist.add(dead, 'activation probe failed', time.time())
+            if stop_event.is_set():
+                return
+            # With nothing else to serve, wait for the saved gateways to come up.
+            while not pool.routes() and restore_thread.is_alive() and not stop_event.is_set():
+                restore_thread.join(1)
             if stop_event.is_set():
                 return
             if not pool.routes():
