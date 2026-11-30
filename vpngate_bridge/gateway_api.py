@@ -702,10 +702,10 @@ def gateway_api_server(port, token, manager):
                 # is answered at once; only the probing work goes async.
                 country = _normalize_country(body['country'])
                 _normalize_sources(body.get('sources', 'both'))
-                _normalize_count(body.get('count', manager.default_count()),
-                                 manager.pool.max_exits_per_country)
                 if manager.has_gateway(country):
                     raise ApiError(409, 'gateway_exists', {'country': country})
+                _normalize_count(body.get('count', manager.default_count()),
+                                 manager.pool.max_exits_per_country)
                 return 202, manager.submit_job(
                     'create', country, None,
                     lambda: manager.create_gateway(

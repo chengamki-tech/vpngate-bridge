@@ -281,6 +281,20 @@ class GatewayApiTests(unittest.TestCase):
         self.assertEqual(status, 409)
         self.assertEqual(body['error'], 'gateway_exists')
 
+    def test_existing_gateway_answers_409_even_when_the_count_exceeds_the_cap(self):
+        self.pool.max_exits_per_country = 2
+        base = self.start_server()
+        ranked = [(self.exits[0], measurement('8.8.4.4'))]
+        with patch('vpngate_bridge.gateway_api.scan_ranked', return_value=[]), \
+                patch('vpngate_bridge.gateway_api.scan_socks5', return_value=ranked), \
+                patch('vpngate_bridge.pool.probe', return_value=measurement('8.8.4.4')):
+            status, _ = self.request_job(base, '/gateways', 'POST',
+                                         {'country': 'US', 'sources': 'socks5', 'count': 1})
+        self.assertEqual(status, 201)
+        status, body = self.request(base, '/gateways', 'POST',
+                                    {'country': 'US', 'sources': 'socks5', 'count': 5})
+        self.assertEqual((status, body['error']), (409, 'gateway_exists'))
+
     def test_create_rejects_invalid_country_sources_and_count(self):
         base = self.start_server()
         for body, error in (({'country': 'USA'}, 'invalid_country'),
