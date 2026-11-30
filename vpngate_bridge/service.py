@@ -299,6 +299,8 @@ def serve(args, stop_event):
             if args.gateway_api_port:
                 try:
                     token = load_or_create_token(args.gateway_api_token_file)
+                    manager.relay_provider = lambda: {
+                        country.code: (country.socks_host, country.socks_port) for country in router.countries()}
                     manager.subscription_provider = lambda: {
                         client.email: render(client.email) for client in authorize()}
                     gateway_api = gateway_api_server(args.gateway_api_port, token, manager)

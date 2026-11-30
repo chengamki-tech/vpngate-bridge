@@ -316,6 +316,15 @@ class GatewayApiTests(unittest.TestCase):
         self.assertEqual(status, 201)
         return body['exits'][0]
 
+    def test_exits_report_their_local_relay_for_the_panel_xray(self):
+        base = self.start_server()
+        self._create_one_socks5(base)
+        self.manager.relay_provider = lambda: {'us-wa-tukwila-01': ('172.18.0.1', 31080)}
+        status, body = self.request(base, '/gateways/US')
+        self.assertEqual(status, 200)
+        exit_ = body['exits'][0]
+        self.assertEqual((exit_['relayHost'], exit_['relayPort']), ('172.18.0.1', 31080))
+
     def test_delete_removes_the_country(self):
         base = self.start_server()
         self._create_one_socks5(base)

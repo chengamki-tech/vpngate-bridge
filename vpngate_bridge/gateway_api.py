@@ -145,6 +145,8 @@ class GatewayManager:
         self.socks5_countries = socks5_countries
         self._socks5_file_lock = threading.Lock()
         self.subscription_provider = subscription_provider
+        # exit id -> (host, port) of the host-local relay the panel's Xray can dial.
+        self.relay_provider = None
         # _lock guards route changes (one activation probe at most), never a
         # whole scan; VPNGate scans share the Docker probe gateways, so
         # _vpngate_scan_lock runs them one at a time. _state guards the dicts.
@@ -221,9 +223,10 @@ class GatewayManager:
 
     # -- serialisation -------------------------------------------------
 
-    def _exit_json(self, route, status, measurement=None):
+    def _exit_json(self, route, status, measurement=None, relay=None):
         if measurement is None:
             measurement = self._measurements.get(route.exit_id)
+        relay_host, relay_port = relay if relay is not None else (None, None)
         return {
             'exitId': route.exit_id,
             'kind': route.kind,
@@ -238,6 +241,8 @@ class GatewayManager:
             'latencyMs': _latency_ms(measurement),
             'speedBps': _speed_bps(measurement),
             'hosting': measurement.hosting if measurement is not None else None,
+            'relayHost': relay_host,
+            'relayPort': relay_port,
         }
 
     def _country_routes(self, country):
@@ -252,8 +257,9 @@ class GatewayManager:
 
     def _gateway_json(self, country):
         routes = self._country_routes(country)
-        exits = [self._exit_json(route, 'active')
-                 for _, route in sorted(routes.items())]
+        relays = self._relays()
+        exits = [self._exit_json(route, 'active', relay=relays.get(exit_id))
+                 for exit_id, route in sorted(routes.items())]
         for exit_id, record in sorted(self._disabled.items()):
             if record['country'] == country:
                 exits.append(self._exit_json(record['route'], 'disabled',
@@ -266,6 +272,15 @@ class GatewayManager:
             target = len(exits)
         return {'country': country, 'sources': sources, 'targetCount': target,
                 'exits': exits}
+
+    def _relays(self):
+        if self.relay_provider is None:
+            return {}
+        try:
+            return self.relay_provider()
+        except Exception:
+            logging.warning('gateway relay addresses unavailable', exc_info=True)
+            return {}
 
     # -- candidate sources (existing probe + score, never relaxed) -----
 
