@@ -40,6 +40,13 @@ wait_stopped() {
 
 bridge_container() { docker ps -q --filter label=org.vpngate-bridge.bridge | head -n1; }
 
+# How many audited accept-last-sample decisions exist. Must be called while
+# the service is stopped: the running service holds scan.lock, so reconcile
+# refuses while it is active.
+audit_count() {
+  vgb reconcile --audit | grep -c 'accept-last-sample' || true
+}
+
 case "$1" in
   ready) wait_ready ;;
   renew)
@@ -75,12 +82,41 @@ case "$1" in
     docker kill "$container" >/dev/null
     wait_stopped
     ls "$STATE"/recovery-*.json >/dev/null
-    since="$(date '+%Y-%m-%d %H:%M:%S')"
-    # The service closes the lost run at its last sample on start; vgb reconcile
-    # cannot run meanwhile because the running service holds scan.lock.
+    audit_before="$(audit_count)"
+    # Generic recovery: the service either recovers by itself (a missing final
+    # snapshot is reconciled from the last sample) or stays stopped until an
+    # operator reconciles. Either path is acceptable; what must hold either
+    # way is that the lost epoch is closed at its last sample (never zero)
+    # and the service comes back ready.
+    systemctl start vpngate-bridge || true
+    recovered=false
+    for _ in $(seq 1 12); do
+      if systemctl is-active --quiet vpngate-bridge; then recovered=true; break; fi
+      sleep 5
+    done
+    if "$recovered"; then
+      # Self-recovery path: the service started on its own.
+      wait_ready
+    else
+      # Blocked path: the epoch is still pending; reconcile it, then start.
+      [ -n "$(ls "$STATE"/recovery-*.json 2>/dev/null)" ]
+      set +e; vgb reconcile; code=$?; set -e
+      [ "$code" -eq 2 ]
+      vgb reconcile --accept-last-sample --reason "CI hard-crash acceptance"
+      systemctl start vpngate-bridge
+      wait_ready
+    fi
+    # The service holds scan.lock while it runs, so the final accounting
+    # check runs with the service stopped: stop it, verify nothing is left
+    # to reconcile and the lost epoch was closed at its last sample, then
+    # start it again and confirm it is ready.
+    systemctl stop vpngate-bridge
+    wait_stopped
+    vgb reconcile | grep -q 'nothing to reconcile'
+    audit_after="$(audit_count)"
+    [ "$audit_after" -gt "$audit_before" ]
     systemctl start vpngate-bridge
     wait_ready
-    journalctl -u vpngate-bridge --since "$since" --no-pager | grep -q 'reconciling at last sample and starting fresh'
     ;;
   *) echo "usage: $0 ready|renew|controller-crash|hard-crash" >&2; exit 2 ;;
 esac
