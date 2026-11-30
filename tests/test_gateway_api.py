@@ -486,6 +486,24 @@ class GatewayApiTests(unittest.TestCase):
         self.assertEqual(status, 503)
         self.assertEqual(body['error'], 'subscription_unavailable')
 
+    def test_vpngate_servers_reports_realtime_fetcher_results(self):
+        self.candidates = [
+            Candidate('8.8.8.8', 'JP', 100, 50_000_000, 'proto udp\nremote 8.8.8.8 1645\n',
+                      alt_configs=('proto tcp\nremote 8.8.8.8 1442\n',)),
+        ]
+        self.manager.fetcher = lambda: {'JP': list(self.candidates)}
+        base = self.start_server()
+        status, body = self.request(base, '/vpngate/servers')
+        self.assertEqual(status, 200)
+        self.assertEqual(body['totalServers'], 1)
+        self.assertEqual(body['totalCountries'], 1)
+        self.assertEqual(body['countries']['JP'], [{
+            'ip': '8.8.8.8',
+            'uptimeMs': 100,
+            'speedBps': 50_000_000,
+            'protocols': ['udp', 'tcp'],
+        }])
+
     def test_create_answers_202_and_the_job_reports_completion(self):
         base = self.start_server()
         ranked = [(self.exits[0], measurement('8.8.4.4'))]

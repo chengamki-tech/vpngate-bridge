@@ -85,6 +85,15 @@ def _format_socks5_exits(payload, out):
         print(f"{ex['id']}  {ex['country']}  {loc}  {scheme}://{ex['host']}:{ex['port']}  hint={hint}  {state}", file=out)
 
 
+def _format_vpngate_servers(payload, out):
+    countries = payload.get('countries', {})
+    print(f"{payload.get('totalServers', 0)} server(s) across {payload.get('totalCountries', len(countries))} country(s):", file=out)
+    for country, servers in sorted(countries.items()):
+        protos = sorted({p for srv in servers for p in srv.get('protocols', [])})
+        proto_text = ','.join(protos) if protos else '-'
+        print(f"  {country}  count={len(servers)}  protocols={proto_text}", file=out)
+
+
 def _api_base(args):
     return f'http://127.0.0.1:{args.api_port}'
 
@@ -148,6 +157,12 @@ def _cmd_api(args, out=sys.stdout):
             raise RuntimeError(payload.get('error', f'HTTP {status}'))
         _format_socks5_exits(payload, out)
         return 0
+    if args.command == 'vpngate-servers':
+        status, payload = _api_request(base, token, 'GET', '/vpngate/servers', timeout=30)
+        if status != 200:
+            raise RuntimeError(payload.get('error', f'HTTP {status}'))
+        _format_vpngate_servers(payload, out)
+        return 0
     raise RuntimeError(f'unknown command: {args.command}')
 
 
@@ -202,6 +217,7 @@ def main(argv=None, out=sys.stdout, err=sys.stderr):
         add_api_flags(p_toggle)
 
     add_api_flags(sub.add_parser('socks5-list', help='list configured static SOCKS5/HTTPS exits'))
+    add_api_flags(sub.add_parser('vpngate-servers', help='list real-time VPNGate servers from website + API'))
 
     for name, desc in (
         ('scan', 'run an evaluation scan (passes remaining args to vpngate_bridge)'),

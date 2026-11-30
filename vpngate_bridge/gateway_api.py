@@ -747,6 +747,33 @@ class GatewayManager:
             save_records(self.socks5_path, [r for r in records if r['id'] != exit_id])
         return {'removed': exit_id}
 
+    def list_vpngate_servers(self):
+        try:
+            grouped = self.fetcher()
+        except Exception as exc:
+            raise ApiError(503, 'exit_source_unavailable') from exc
+        countries = {}
+        total = 0
+        for country, candidates in sorted(grouped.items()):
+            rows = []
+            for cand in candidates:
+                total += 1
+                protos = []
+                for cfg in (cand.config, *getattr(cand, 'alt_configs', ())):
+                    match = re.search(r'(?im)^\s*proto\s+(udp|tcp(?:-client)?)\b', cfg)
+                    if match:
+                        proto = 'tcp' if match.group(1).lower().startswith('tcp') else 'udp'
+                        if proto not in protos:
+                            protos.append(proto)
+                rows.append({
+                    'ip': cand.ip,
+                    'uptimeMs': cand.uptime_ms,
+                    'speedBps': cand.advertised_speed_bps,
+                    'protocols': protos,
+                })
+            countries[country] = rows
+        return {'countries': countries, 'totalServers': total, 'totalCountries': len(countries)}
+
     def subscription_content(self):
         if self.subscription_provider is None:
             raise ApiError(503, 'subscription_unavailable')
@@ -878,6 +905,8 @@ def gateway_api_server(port, token, manager):
             match = re.fullmatch(r'/socks5-exits/([^/]+)', self.path)
             if match is not None and self.command == 'DELETE':
                 return 200, manager.delete_socks5_exit(unquote(match.group(1)))
+            if self.path == '/vpngate/servers' and self.command == 'GET':
+                return 200, manager.list_vpngate_servers()
             if self.path == '/subscription' and self.command == 'GET':
                 return 200, manager.subscription_content()
             return 404, {'error': 'not_found'}

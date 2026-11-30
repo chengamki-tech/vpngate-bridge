@@ -53,6 +53,14 @@ class _FakeApiHandler(BaseHTTPRequestHandler):
                 'host': 'proxy.example.com', 'port': 8443, 'scheme': 'https',
                 'hintExitIp': '1.0.0.1', 'inUse': True,
             }]})
+        if self.path == '/vpngate/servers':
+            return self._reply(200, {
+                'totalServers': 3, 'totalCountries': 2,
+                'countries': {
+                    'JP': [{'ip': '8.8.8.8', 'protocols': ['udp', 'tcp']}],
+                    'RU': [{'ip': '1.1.1.1', 'protocols': ['udp']}, {'ip': '9.9.9.9', 'protocols': ['tcp']}],
+                },
+            })
         if self.path == '/jobs/' + 'a' * 32:
             _FakeApiHandler.job_polls += 1
             if _FakeApiHandler.job_polls < 2:
@@ -129,6 +137,11 @@ class CliTests(unittest.TestCase):
             out = io.StringIO()
             self.assertEqual(cli_main(['socks5-list', *port_args], out=out), 0)
             self.assertIn('https://proxy.example.com:8443', out.getvalue())
+
+            out = io.StringIO()
+            self.assertEqual(cli_main(['vpngate-servers', *port_args], out=out), 0)
+            self.assertIn('3 server(s) across 2 country(s):', out.getvalue())
+            self.assertIn('RU  count=2  protocols=tcp,udp', out.getvalue())
 
             out = io.StringIO()
             with patch('vpngate_bridge.cli.time.sleep'):

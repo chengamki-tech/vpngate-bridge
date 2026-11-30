@@ -22,6 +22,7 @@ Usage: vgb COMMAND
   enable-exit CC EXIT_ID         re-enable a disabled exit
   disable-exit CC EXIT_ID        disable an active exit
   socks5-list                    list static SOCKS5/HTTPS exits in the pool
+  vpngate-servers                list real-time VPNGate servers (website + API)
   doctor                         preflight checks
   reconcile [--accept-last-sample --reason TEXT] | reconcile --audit
                                  after a hard crash: close the lost epoch (audited)
@@ -75,7 +76,7 @@ PY
     load_env
     python3 -m vpngate_bridge.setup_panel --wait 5 --add-client "$2" --total-gb "${3:-0}" --days "${4:-0}"
     ;;
-  gateways|socks5-list)
+  gateways|socks5-list|vpngate-servers)
     load_env
     python3 -m vpngate_bridge.cli "$1"
     ;;

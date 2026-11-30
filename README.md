@@ -1,10 +1,10 @@
-# VPNGate Bridge (v1.0.0)
+# VPNGate Bridge (v1.0.1)
 
 VPNGate Bridge turns VPNGate OpenVPN relays and curated static SOCKS5/HTTPS proxies into country-specific sing-box entries (VLESS+WS+TLS and Hysteria2) managed through a loopback 3x-ui panel.
 
 Implemented components:
 
-- **VPNGate discovery with mirror failover and dual-protocol extraction**: Fetches `/api/iphone/` from `www.vpngate.net` with automatic failover to mirrors listed on `sites.aspx` (plus `VGB_VPNGATE_MIRRORS` and built-in fallback mirrors). Best-effort parsing of VPNGate's `/cn/` table extracts both TCP and UDP OpenVPN ports per relay, and concurrent TCP pre-screening drops unreachable TCP relays before spinning up Docker containers.
+- **VPNGate discovery with mirror failover and dual-protocol extraction**: Fetches `/api/iphone/` and `/cn/` together (including downloading `.ovpn` files for web-only servers not included in `/api/iphone/`), with automatic failover to mirrors listed on `sites.aspx`, `VGB_VPNGATE_MIRRORS`, and built-in fallback mirrors. Parses VPNGate's `/cn/` table to extract both TCP and UDP OpenVPN ports per relay, and concurrent TCP pre-screening drops unreachable TCP relays before spinning up Docker containers.
 - **Isolated OpenVPN gateways**: Rebuilds relay configurations from a strict allowlist and pins their remote IP. Each Docker gateway installs default-deny IPv4/IPv6 rules and exposes private SOCKS5 only after the tunnel is ready, relaying both TCP and UDP destinations (`SOCKS UDP ASSOCIATE` over `tun0`; [run 46259605702](https://github.com/chengamki-tech/vpngate-bridge/actions/runs/46259605702)).
 - **Static SOCKS5 and HTTPS proxy exits**: `--socks5-exits` loads a mode-0600 list of `socks5h://` and `https://` (`HTTP CONNECT` over TLS) exits, probed and scored alongside VPNGate relays. Proxy credentials stay in the controller and never appear in `sing-box` configs, `routes.json`, or logs.
 - **Measured probing and /24 subnet blacklisting**: Probes through disposable, CPU/memory-limited gateways. Rejects timeouts, mismatched exit countries, hosting exits, duplicate exit IPs, and blacklisted subnets; scores eligible exits by latency (30%), speed (30%), 3-sample stability (25%), and uptime (15%). Failed relay `/24`s (IPv4) or `/64`s (IPv6) are blacklisted for 24 hours (7 days after 3 deaths in 24h); metadata-provider outages (`ClassificationError`) reject candidates without poisoning subnets. Non-hosting classification does **not** prove residential ownership.
@@ -40,7 +40,7 @@ vgb create-gateway US both 2    # create a country gateway via management API
 vgb swap-exit JP JP             # swap an exit with a same-country standby
 vgb socks5-list                 # list static SOCKS5/HTTPS exits in the pool
 vgb doctor                      # preflight host and panel checks
-vgb version                     # print installed version (1.0.0)
+vgb version                     # print installed version (1.0.1)
 ```
 
 Country ports `20000–60000` need TCP (VLESS) and UDP (Hysteria2). A Chinese walkthrough is in [docs/quickstart.zh-CN.md](docs/quickstart.zh-CN.md), and detailed architecture/operations are in [docs/deployment.md](docs/deployment.md).

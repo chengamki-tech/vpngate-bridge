@@ -1,4 +1,4 @@
-# 快速上手（中文，v1.0.0）
+# 快速上手（中文，v1.0.1）
 
 > 注意：VPNGate 节点由志愿者运营，会记录连接元数据；"非 hosting" 不代表一定是住宅 IP。
 
@@ -42,7 +42,7 @@ vgb create-gateway US both 2    # 通过管理 API 为指定国家创建网关�
 vgb swap-exit JP JP             # 立即替换指定出口为同国备用节点
 vgb socks5-list                 # 查看静态 SOCKS5/HTTPS 代理池
 vgb doctor                      # 环境自检
-vgb version                     # 查看版本号 (1.0.0)
+vgb version                     # 查看版本号 (1.0.1)
 ```
 
 程序会自动通过 `vpngate.net` 主站及 `sites.aspx` 镜像站容灾拉取节点并提取 TCP/UDP 双协议配置，同时并发预筛可达的 TCP 端口以加速首次扫描。如果一个合格节点都没有，服务以退出码 75 结束，systemd 每 5 分钟自动重试。新增或删除用户后几秒内会自动生效；3x-ui 面板短时重启或会话过期会自动恢复，不会断开已建立的 OpenVPN 网关，已有用户的订阅链接保持不变。

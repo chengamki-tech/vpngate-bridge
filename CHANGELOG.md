@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.0.1 (2026-11-30)
+
+### Added
+- **Full VPNGate website + API real-time union** (`vpngate_bridge.fetcher`): `fetch()` now merges `/api/iphone/` with all OpenVPN server rows on `/cn/`, concurrently downloads `.ovpn` configs via `/common/openvpn_download.aspx` for web-only servers missing from `/api/iphone/`, and falls back to `/cn/` directly if `/api/iphone/` fails on an origin.
+- **Real-time VPNGate server inspection** (`gateway_api.py`, `vpngate_bridge.cli`, `scripts/vgb`): added `GET /vpngate/servers` and `vgb vpngate-servers`.
+
 ## v1.0.0 (2026-11-30)
 
 ### Added

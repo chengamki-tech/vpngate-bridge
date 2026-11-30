@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "vpngate-bridge"
-version = "1.0.0"
+version = "1.0.1"
 description = "Turn VPNGate OpenVPN relays and static SOCKS5/HTTPS exits into sing-box entries managed through 3x-ui"
 readme = "README.md"
 license = { file = "LICENSE" }

@@ -12,6 +12,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, replace
 from typing import Dict, Iterable, List, Optional, Tuple
 
@@ -37,6 +38,13 @@ _PROTO_RE = re.compile(r"(?im)^(\s*proto\s+)(udp|tcp(?:-client)?)\b.*$")
 _REMOTE_RE = re.compile(r"(?im)^(\s*remote\s+)(\S+)\s+(\d+)\b.*$")
 _DO_OPENVPN_RE = re.compile(r"do_openvpn\.aspx\?([^'\"\s<>]+)")
 _SITE_MIRROR_RE = re.compile(r"""href=['"](https?://[^'"\s<>]+?)/(?:cn|en)/['"]""")
+_TR_RE = re.compile(r"<tr[^>]*>(.*?)</tr>", re.S | re.I)
+_FLAG_RE = re.compile(r"flags/([A-Za-z]{2})\.", re.I)
+_SPEED_MBPS_RE = re.compile(r"([0-9][0-9,]*(?:\.[0-9]+)?)\s*Mbps", re.I)
+_UPTIME_RE = re.compile(
+    r"(\d+)\s*(天|小时|分钟|秒|days?|hours?|hrs?|mins?|minutes?|secs?|seconds?)",
+    re.I,
+)
 
 
 @dataclass(frozen=True)
@@ -115,6 +123,138 @@ def _parse_port(value: str) -> Optional[int]:
         return None
     port = int(value)
     return port if 1 <= port <= 65535 else None
+
+
+def _parse_uptime_ms(text: str) -> int:
+    match = _UPTIME_RE.search(text)
+    if not match:
+        return 0
+    value = int(match.group(1))
+    unit = match.group(2).lower()
+    if unit in ("天", "day", "days"):
+        return value * 86_400_000
+    if unit in ("小时", "hour", "hours", "hr", "hrs"):
+        return value * 3_600_000
+    if unit in ("分钟", "min", "mins", "minute", "minutes"):
+        return value * 60_000
+    return value * 1_000
+
+
+def _parse_speed_bps(text: str) -> int:
+    match = _SPEED_MBPS_RE.search(text)
+    if not match:
+        return 0
+    try:
+        mbps = float(match.group(1).replace(",", ""))
+    except ValueError:
+        return 0
+    return max(0, int(mbps * 1_000_000))
+
+
+def parse_web_rows(html_text: str) -> List[dict]:
+    """Parse all OpenVPN server rows from VPNGate's /cn/ or /en/ HTML table."""
+    rows: List[dict] = []
+    seen_ips = set()
+    for row_html in _TR_RE.findall(html_text):
+        if "do_openvpn.aspx" not in row_html:
+            continue
+        flag_match = _FLAG_RE.search(row_html)
+        link_match = _DO_OPENVPN_RE.search(row_html)
+        if flag_match is None or link_match is None:
+            continue
+        country = flag_match.group(1).upper()
+        if not re.fullmatch(r"[A-Z]{2}", country):
+            continue
+        query = urllib.parse.parse_qs(html.unescape(link_match.group(1)), keep_blank_values=False)
+        ip_raw = (query.get("ip") or [""])[0].strip()
+        try:
+            ip = str(ipaddress.ip_address(ip_raw))
+        except ValueError:
+            continue
+        if ip in seen_ips:
+            continue
+        tcp_port = _parse_port((query.get("tcp") or ["0"])[0])
+        udp_port = _parse_port((query.get("udp") or ["0"])[0])
+        if tcp_port is None and udp_port is None:
+            continue
+        sid = (query.get("sid") or [""])[0].strip()
+        hid = (query.get("hid") or [""])[0].strip()
+        if not sid.isdigit() or not hid.isdigit():
+            continue
+        plain = re.sub(r"<[^>]+>", " ", row_html)
+        seen_ips.add(ip)
+        rows.append({
+            "ip": ip,
+            "country": country,
+            "tcp_port": tcp_port,
+            "udp_port": udp_port,
+            "sid": sid,
+            "hid": hid,
+            "uptime_ms": _parse_uptime_ms(plain),
+            "speed_bps": _parse_speed_bps(plain),
+        })
+    return rows
+
+
+def _download_web_candidate(origin: str, row: dict, *, timeout: int) -> Optional[Candidate]:
+    ip = row["ip"]
+    if row["udp_port"] is not None:
+        proto_query = f"udp=1&host={ip}&port={row['udp_port']}"
+        alt_target = ("tcp", row["tcp_port"]) if row["tcp_port"] is not None else None
+    else:
+        proto_query = f"tcp=1&host={ip}&port={row['tcp_port']}"
+        alt_target = None
+    url = f"{origin}/common/openvpn_download.aspx?sid={row['sid']}&{proto_query}&hid={row['hid']}"
+    try:
+        raw = _read_url(url, timeout=timeout, max_bytes=MAX_CONFIG)
+        config = raw.decode("utf-8-sig")
+    except (OSError, urllib.error.URLError, ValueError, UnicodeError):
+        return None
+    if "\x00" in config or not re.search(r"(?im)^\s*remote\s+\S+", config):
+        return None
+    alts: Tuple[str, ...] = ()
+    if alt_target is not None:
+        try:
+            alt_cfg = with_protocol(config, ip, alt_target[0], alt_target[1])
+            if alt_cfg != config:
+                alts = (alt_cfg,)
+        except ValueError:
+            pass
+    return Candidate(
+        ip,
+        row["country"],
+        row["uptime_ms"],
+        row["speed_bps"],
+        config,
+        alt_configs=alts,
+    )
+
+
+def fetch_web_candidates(
+    origin: str,
+    rows: List[dict],
+    *,
+    existing_ips: Iterable[str] = (),
+    timeout: int = 10,
+    max_workers: int = 8,
+) -> List[Candidate]:
+    """Download .ovpn configs for OpenVPN servers listed on the website but missing from CSV."""
+    seen = set(existing_ips)
+    missing = [row for row in rows if row["ip"] not in seen]
+    if not missing:
+        return []
+    candidates: List[Candidate] = []
+    workers = min(max_workers, len(missing))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = [pool.submit(_download_web_candidate, origin, row, timeout=timeout) for row in missing]
+        for future in as_completed(futures):
+            try:
+                cand = future.result()
+            except Exception:
+                cand = None
+            if cand is not None:
+                candidates.append(cand)
+    return candidates
 
 
 def with_protocol(config: str, server_ip: str, proto: str, port: int) -> str:
@@ -245,6 +385,7 @@ def fetch(
     mirrors: Optional[Iterable[str]] = None,
     timeout: int = 10,
     include_dual_proto: bool = True,
+    include_web_only: bool = True,
 ) -> Dict[str, List[Candidate]]:
     queue = _build_origins(mirrors)
     tried = set()
@@ -256,38 +397,70 @@ def fetch(
         if origin in tried:
             continue
         tried.add(origin)
+        grouped: Optional[Dict[str, List[Candidate]]] = None
+        csv_error: Optional[Exception] = None
         try:
             payload = _read_url(origin + "/api/iphone/", timeout=timeout, max_bytes=MAX_RESPONSE)
             grouped = parse_csv(payload.decode("utf-8-sig"))
         except (OSError, urllib.error.URLError, ValueError, UnicodeError) as exc:
+            csv_error = exc
             last_error = exc
-            logging.warning("VPNGate feed %s failed (%s); trying fallback", origin, type(exc).__name__)
-            if mirrors is None and not discovered_sites:
-                discovered_sites = True
+            logging.warning("VPNGate feed %s failed (%s); checking web/fallback", origin, type(exc).__name__)
+
+        if include_dual_proto or include_web_only or grouped is None:
+            page = None
+            if grouped is not None or include_web_only:
                 try:
-                    sites_html = _read_url(
-                        PRIMARY_ORIGIN + "/cn/sites.aspx",
-                        timeout=min(timeout, 5),
+                    page = _read_url(
+                        origin + "/cn/",
+                        timeout=min(timeout, 10),
                         max_bytes=MAX_HTML_RESPONSE,
                     ).decode("utf-8", "replace")
-                    for found in reversed(parse_sites_mirrors(sites_html)):
-                        if found not in tried and found not in queue:
-                            queue.insert(0, found)
-                except (OSError, urllib.error.URLError, ValueError, UnicodeError):
-                    pass
-            continue
+                except (OSError, urllib.error.URLError, ValueError, UnicodeError) as exc:
+                    logging.debug("VPNGate web list skipped for %s: %s", origin, exc)
 
-        if include_dual_proto:
+            if page is not None:
+                if grouped is None and include_web_only:
+                    web_rows = parse_web_rows(page)
+                    if web_rows:
+                        web_cands = fetch_web_candidates(origin, web_rows, timeout=timeout)
+                        if web_cands:
+                            grouped = defaultdict(list)
+                            for cand in web_cands:
+                                grouped[cand.country].append(cand)
+                            grouped = dict(grouped)
+                elif grouped is not None:
+                    if include_dual_proto:
+                        grouped = enrich_dual_protocol(grouped, page)
+                    if include_web_only:
+                        web_rows = parse_web_rows(page)
+                        if web_rows:
+                            existing_ips = {c.ip for cands in grouped.values() for c in cands}
+                            extra = fetch_web_candidates(
+                                origin, web_rows, existing_ips=existing_ips, timeout=timeout
+                            )
+                            if extra:
+                                merged = defaultdict(list, {k: list(v) for k, v in grouped.items()})
+                                for cand in extra:
+                                    merged[cand.country].append(cand)
+                                grouped = dict(merged)
+
+        if grouped is not None:
+            return grouped
+
+        if csv_error is not None and mirrors is None and not discovered_sites:
+            discovered_sites = True
             try:
-                page = _read_url(
-                    origin + "/cn/",
-                    timeout=min(timeout, 10),
+                sites_html = _read_url(
+                    PRIMARY_ORIGIN + "/cn/sites.aspx",
+                    timeout=min(timeout, 5),
                     max_bytes=MAX_HTML_RESPONSE,
                 ).decode("utf-8", "replace")
-                grouped = enrich_dual_protocol(grouped, page)
-            except (OSError, urllib.error.URLError, ValueError, UnicodeError) as exc:
-                logging.debug("VPNGate dual-protocol enrichment skipped for %s: %s", origin, exc)
-        return grouped
+                for found in reversed(parse_sites_mirrors(sites_html)):
+                    if found not in tried and found not in queue:
+                        queue.insert(0, found)
+            except (OSError, urllib.error.URLError, ValueError, UnicodeError):
+                pass
 
     assert last_error is not None
     raise last_error

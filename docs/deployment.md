@@ -1,4 +1,4 @@
-# Deployment and Operations (v1.0.0)
+# Deployment and Operations (v1.0.1)
 
 The service joins VPNGate discovery (with mirror failover, dual TCP/UDP extraction, and concurrent TCP pre-screening), measured selection, gateway activation, stable private routing, sing-box leases, authenticated subscriptions, dynamic client-roster reconciliation, panel short-restart recovery, and the configurable healer.
 
@@ -88,6 +88,9 @@ publicly. Every endpoint except `GET /health` requires
 - `GET /socks5-exits` / `POST /socks5-exits` / `DELETE /socks5-exits/{id}` —
   list, validate/add (`socks5h://`, `socks5://` normalized to `socks5h://`,
   and `https://`), or delete idle static proxy exits in `socks5-exits.json`.
+- `GET /vpngate/servers` — live, uncached VPNGate server list merged from
+  `/api/iphone/` and `/cn/` (per-country server IPs, uptime, advertised
+  speed, and supported TCP/UDP protocols).
 - `GET /subscription` — the currently rendered per-client subscription
   contents (the same base64 link lists the subscription endpoint
   serves). The API never accepts a raw IP as an exit: probing cannot be
