@@ -70,3 +70,18 @@ class BuildSocks5ExitsTests(unittest.TestCase):
             self.assertNotIn('proxy.example.com', stdout.getvalue())
             self.assertNotIn('8.8.4.4', stdout.getvalue())
             self.assertIn('read 2 pool records; kept 1 exits', stdout.getvalue())
+
+    def test_protocol_https_and_auto_select_https_proxy_url(self):
+        records = [
+            {
+                'asn': 1234, 'asn_org': 'RCN', 'city': 'Seattle', 'region': 'WA',
+                'exit_ip': '8.8.4.4', 'latency_ms': 50,
+                'https_proxy_url': 'https://user:pass@proxy.example.com:8443',
+                'socks_proxy_url': '',
+            },
+        ]
+        self.assertEqual(module.build_exits(records, protocol='socks5')[0], [])
+        https_exits, _ = module.build_exits(records, protocol='https')
+        self.assertEqual(https_exits[0]['proxy_url'], 'https://user:pass@proxy.example.com:8443')
+        auto_exits, _ = module.build_exits(records, protocol='auto')
+        self.assertEqual(auto_exits[0]['proxy_url'], 'https://user:pass@proxy.example.com:8443')

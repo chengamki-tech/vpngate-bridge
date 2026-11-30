@@ -22,7 +22,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from vpngate_bridge.socks5 import parse_proxy_url  # noqa: E402
+from vpngate_bridge.socks5 import parse_exit_proxy_url  # noqa: E402
 
 CLOUD_ASN_MARKERS = ('akamai', 'microsoft', 'amazon')
 
@@ -55,8 +55,18 @@ def state_code(region):
     return STATE_CODES.get(region)
 
 
-def build_exits(records):
+def _pick_proxy_url(record, protocol):
+    if protocol == 'socks5':
+        return record.get('socks_proxy_url') or ''
+    if protocol == 'https':
+        return record.get('https_proxy_url') or ''
+    return record.get('socks_proxy_url') or record.get('https_proxy_url') or ''
+
+
+def build_exits(records, *, protocol='socks5'):
     """Return (exits, stats) for pool records; exits are latency-ordered."""
+    if protocol not in ('socks5', 'https', 'auto'):
+        raise ValueError('protocol must be socks5, https or auto')
     stats = {'read': 0, 'kept': 0, 'cloud_asn': 0, 'invalid': 0, 'duplicate': 0}
     candidates = []
     for record in records:
@@ -67,9 +77,9 @@ def build_exits(records):
         if any(marker in str(record.get('asn_org') or '').lower() for marker in CLOUD_ASN_MARKERS):
             stats['cloud_asn'] += 1
             continue
-        url = record.get('socks_proxy_url') or ''
+        url = _pick_proxy_url(record, protocol)
         try:
-            parse_proxy_url(url)
+            parse_exit_proxy_url(url)
         except ValueError:
             stats['invalid'] += 1
             continue
@@ -108,9 +118,11 @@ def build_exits(records):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description='Build a SOCKS5 exits config from a ur.io pool export')
+    parser = argparse.ArgumentParser(description='Build a SOCKS5/HTTPS exits config from a ur.io pool export')
     parser.add_argument('--input', required=True, type=Path, help='pool JSONL file, one proxy record per line')
     parser.add_argument('--output', required=True, type=Path, help='0600 JSON config file to write')
+    parser.add_argument('--protocol', choices=('socks5', 'https', 'auto'), default='socks5',
+                        help='proxy URL field to extract (default: socks5)')
     args = parser.parse_args(argv)
     records = []
     with args.input.open() as handle:
@@ -118,7 +130,7 @@ def main(argv=None):
             line = line.strip()
             if line:
                 records.append(json.loads(line))
-    exits, stats = build_exits(records)
+    exits, stats = build_exits(records, protocol=args.protocol)
     descriptor = os.open(args.output, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(descriptor, 'w') as output:
         output.write(json.dumps(exits, indent=2) + '\n')

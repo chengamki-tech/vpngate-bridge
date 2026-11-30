@@ -30,7 +30,7 @@ from .fetcher import fetch
 from .probe import ClassificationError, ProbeError
 from .scanner import scan_ranked, scan_socks5
 from .selection import score
-from .socks5 import parse_proxy_url, read_records, save_records, vpngate_slot_id
+from .socks5 import parse_exit_proxy_url, read_records, save_records, vpngate_slot_id
 
 DEFAULT_PORT = 8091
 DEFAULT_TOKEN_FILE = '/etc/vpngate-bridge/gateway-api.token'
@@ -665,7 +665,7 @@ class GatewayManager:
             raise ApiError(503, 'exit_source_unavailable') from exc
 
     def _endpoints_in_use(self):
-        return {(route.socks_host, route.socks_port, route.socks_user)
+        return {(getattr(route, 'proxy_scheme', 'socks5h'), route.socks_host, route.socks_port, route.socks_user)
                 for route in self.pool.routes().values() if route.kind == 'socks5'}
 
     def list_socks5_exits(self):
@@ -674,12 +674,15 @@ class GatewayManager:
         in_use = self._endpoints_in_use()
         exits = []
         for record in records:
-            host, port, username, _ = parse_proxy_url(record['proxy_url'])
-            exits.append({'id': record['id'], 'country': record['country'],
-                          'region': record.get('region', ''), 'city': record.get('city', ''),
-                          'host': host, 'port': port,
-                          'hintExitIp': record.get('hint_exit_ip', ''),
-                          'inUse': (host, port, username) in in_use})
+            scheme, host, port, username, _ = parse_exit_proxy_url(record['proxy_url'])
+            entry = {'id': record['id'], 'country': record['country'],
+                     'region': record.get('region', ''), 'city': record.get('city', ''),
+                     'host': host, 'port': port,
+                     'hintExitIp': record.get('hint_exit_ip', ''),
+                     'inUse': (scheme, host, port, username) in in_use}
+            if scheme != 'socks5h':
+                entry['scheme'] = scheme
+            exits.append(entry)
         return {'exits': exits}
 
     def _new_socks5_record(self, item, taken_ids, endpoints):
@@ -689,7 +692,7 @@ class GatewayManager:
         if isinstance(url, str) and url.strip().lower().startswith('socks5://'):
             url = 'socks5h://' + url.strip()[len('socks5://'):]
         try:
-            host, port, username, _ = parse_proxy_url(url.strip() if isinstance(url, str) else url)
+            scheme, host, port, username, _ = parse_exit_proxy_url(url.strip() if isinstance(url, str) else url)
         except ValueError:
             raise ValueError('invalid_proxy_url')
         country = item.get('country')
@@ -702,13 +705,13 @@ class GatewayManager:
         if region and not re.fullmatch(r'[A-Z0-9]{1,8}', region):
             raise ValueError('invalid_region')
         city = re.sub(r'[^a-z0-9]+', '-', str(item.get('city') or '').lower()).strip('-')
-        if (host, port, username) in endpoints:
+        if (scheme, host, port, username) in endpoints:
             raise ValueError('duplicate_endpoint')
         stem = '-'.join(part for part in (country.lower(), region.lower(), city) if part)
         number = 1
         while f'{stem}-{number:02d}' in taken_ids:
             number += 1
-        endpoints.add((host, port, username))
+        endpoints.add((scheme, host, port, username))
         return {'id': f'{stem}-{number:02d}', 'country': country, 'region': region,
                 'city': city, 'proxy_url': url.strip()}
 
@@ -718,7 +721,7 @@ class GatewayManager:
         with self._socks5_file_lock:
             records = self._socks5_records()
             taken = {record['id'] for record in records}
-            endpoints = {parse_proxy_url(record['proxy_url'])[:3] for record in records}
+            endpoints = {parse_exit_proxy_url(record['proxy_url'])[:4] for record in records}
             added, rejected = [], []
             for index, item in enumerate(items):
                 try:
@@ -739,7 +742,7 @@ class GatewayManager:
             match = [record for record in records if record['id'] == exit_id]
             if not match:
                 raise ApiError(404, 'exit_not_found', {'exitId': exit_id})
-            if parse_proxy_url(match[0]['proxy_url'])[:3] in self._endpoints_in_use():
+            if parse_exit_proxy_url(match[0]['proxy_url'])[:4] in self._endpoints_in_use():
                 raise ApiError(409, 'exit_in_use', {'exitId': exit_id})
             save_records(self.socks5_path, [r for r in records if r['id'] != exit_id])
         return {'removed': exit_id}

@@ -1,8 +1,11 @@
-import json
 import asyncio
+import base64
+import json
 import os
 import socket
 import socketserver
+import ssl
+import subprocess
 import tempfile
 import threading
 import unittest
@@ -217,5 +220,79 @@ class RouterTests(unittest.TestCase):
                 writer.get_extra_info.return_value = ('10.1.0.210', 12345)
                 asyncio.run(router._relay('JP', Mock(), writer))
                 connect.assert_not_awaited()
+        finally:
+            router.close()
+
+    def test_https_proxy_exit_bridges_socks5_connect_over_tls_and_handles_auth_failure(self):
+        cert = Path(self.directory.name) / 'cert.pem'
+        key = Path(self.directory.name) / 'key.pem'
+        subprocess.run(
+            ['openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes',
+             '-keyout', str(key), '-out', str(cert),
+             '-subj', '/CN=localhost', '-addext', 'subjectAltName=DNS:localhost,IP:127.0.0.1'],
+            check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        server_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        server_ctx.load_cert_chain(certfile=str(cert), keyfile=str(key))
+        client_ctx = ssl.create_default_context(cafile=str(cert))
+
+        observed = []
+
+        class HttpsProxy(socketserver.BaseRequestHandler):
+            def handle(self):
+                with server_ctx.wrap_socket(self.request, server_side=True) as tls_sock:
+                    buf = b''
+                    while b'\r\n\r\n' not in buf:
+                        chunk = tls_sock.recv(4096)
+                        if not chunk:
+                            return
+                        buf += chunk
+                    observed.append(buf.decode('ascii', 'replace'))
+                    expected_auth = base64.b64encode(b'proxy-user:sekret-https').decode('ascii')
+                    if f'Proxy-Authorization: Basic {expected_auth}' not in observed[-1]:
+                        tls_sock.sendall(b'HTTP/1.1 407 Proxy Authentication Required\r\n\r\n')
+                        return
+                    tls_sock.sendall(b'HTTP/1.1 200 Connection Established\r\n\r\n')
+                    while True:
+                        data = tls_sock.recv(65536)
+                        if not data:
+                            return
+                        tls_sock.sendall(b'https:' + data)
+
+        proxy = socketserver.ThreadingTCPServer(('127.0.0.1', 0), HttpsProxy)
+        proxy.daemon_threads = True
+        threading.Thread(target=proxy.serve_forever, daemon=True).start()
+        self.backends.append(proxy)
+
+        router = GatewayRouter(
+            os.environ.get('VGB_ROUTER_TEST_HOST', '127.0.0.1'),
+            Path(self.directory.name) / 'https-routes.json',
+            ssl_context=client_ctx,
+        )
+        try:
+            good_route = ActiveRoute(
+                'US', '8.8.8.8', '8.8.4.4', 'localhost', proxy.server_address[1],
+                42000, 42001, exit_id='us-wa-seattle-01', kind='socks5',
+                socks_user='proxy-user', socks_pass='sekret-https', proxy_scheme='https',
+            )
+            slot = router.publish({'us-wa-seattle-01': good_route})[0]
+            with socket.create_connection((slot.socks_host, slot.socks_port), timeout=2) as conn:
+                self.assertEqual(self.sing_box_handshake(conn), b'\x05\x00')
+                # SOCKS5 CONNECT to 93.184.216.34:443
+                conn.sendall(b'\x05\x01\x00\x01' + socket.inet_aton('93.184.216.34') + (443).to_bytes(2, 'big'))
+                self.assertEqual(conn.recv(10), b'\x05\x00\x00\x01\x00\x00\x00\x00\x00\x00')
+                conn.sendall(b'hello-tls')
+                self.assertEqual(conn.recv(100), b'https:hello-tls')
+            self.assertIn('CONNECT 93.184.216.34:443 HTTP/1.1', observed[0])
+
+            bad_route = replace(good_route, socks_pass='wrong-sekret-pass')
+            router.publish({'us-wa-seattle-01': bad_route})
+            with self.assertLogs(level='WARNING') as logs:
+                with socket.create_connection((slot.socks_host, slot.socks_port), timeout=2) as conn:
+                    self.assertEqual(self.sing_box_handshake(conn), b'\x05\x00')
+                    conn.sendall(b'\x05\x01\x00\x01' + socket.inet_aton('93.184.216.34') + (443).to_bytes(2, 'big'))
+                    self.assertEqual(conn.recv(10)[:2], b'\x05\x01')
+                    self.assertEqual(conn.recv(100), b'')
+            self.assertNotIn('wrong-sekret-pass', '\n'.join(logs.output))
         finally:
             router.close()

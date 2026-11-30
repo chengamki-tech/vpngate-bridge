@@ -17,7 +17,7 @@ from vpngate_bridge.bridge import Client, Country, build_config
 from vpngate_bridge.fetcher import Candidate
 from vpngate_bridge.coordinator import AccessRevoked
 from vpngate_bridge.meter import MeterError
-from vpngate_bridge.panel import PanelClient
+from vpngate_bridge.panel import PanelClient, PanelError
 from vpngate_bridge.selection import Measurement
 from vpngate_bridge.probe import ProbeError
 from vpngate_bridge.service import parser, serve
@@ -346,3 +346,24 @@ class ServiceTests(unittest.TestCase):
             self.assertEqual(probe.call_count, 2, 'blacklisted neighbors must not be probed again')
         self.runtime.assert_called_once()
         self.assertEqual(self.router.close.call_count, 2)
+
+    def test_recovers_from_brief_panel_restart_without_dropping_gateways(self):
+        stop = threading.Event()
+        calls = []
+
+        def tick():
+            calls.append(self.generation)
+            if len(calls) == 1:
+                return [self.client]
+            if len(calls) == 2:
+                raise PanelError('panel network error')
+            if len(calls) == 3:
+                stop.set()
+            return [self.client]
+
+        self.controller.tick.side_effect = tick
+        with patch('vpngate_bridge.service._login') as relogin:
+            serve(self.args, stop)
+        self.assertEqual(self.generation, 2)
+        self.assertGreaterEqual(relogin.call_count, 2)
+        self.gateway.open.assert_called_once()

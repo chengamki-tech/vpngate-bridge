@@ -2,11 +2,14 @@
 import http.cookiejar
 import ipaddress
 import json
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
 from dataclasses import dataclass
+
+from . import __version__
 
 
 class PanelError(Exception):
@@ -40,7 +43,7 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 class Panel:
-    def __init__(self, base_url, username, password):
+    def __init__(self, base_url, username, password, *, transient_retries=2, retry_delay=0.5):
         if not isinstance(base_url, str) or any(ord(ch) <= 32 for ch in base_url):
             raise ValueError('invalid panel URL')
         try:
@@ -71,10 +74,16 @@ class Panel:
         self._logged_in = False
         self._csrf = None
         self._two_factor_code = None
+        self._transient_retries = max(0, int(transient_retries))
+        self._retry_delay = max(0.0, float(retry_delay))
 
     def _request_once(self, path, body=None):
         data = None if body is None else json.dumps(body).encode('utf-8')
-        headers = {'Content-Type': 'application/json', 'Accept': 'application/json', 'User-Agent': 'vpngate-bridge/0.1'}
+        headers = {
+            'Content-Type': 'application/json',
+            'Accept': 'application/json',
+            'User-Agent': f'vpngate-bridge/{__version__}',
+        }
         if body is not None and self._csrf:
             headers['X-CSRF-Token'] = self._csrf
         request = urllib.request.Request(self._base + path, data=data, headers=headers)
@@ -103,25 +112,37 @@ class Panel:
             # HTTP errors and URLs may contain secrets; do not expose their details.
             raise PanelError('invalid panel response') from None
 
+    @staticmethod
+    def _is_transient_error(exc):
+        message = str(exc)
+        return message == 'panel network error' or message in ('panel HTTP 502', 'panel HTTP 503', 'panel HTTP 504')
+
     def _request(self, path, body=None):
-        """One request, recovering from an expired panel session.
+        """One request, tolerating brief panel restarts and expired sessions.
 
         The panel answers unauthenticated API calls with 404, so a
         session that died mid-run looks like a missing endpoint; the live
         service died on exactly that about six hours after login. When a
         call fails that way while logged in, log in again once (replaying
         the two-factor code given at login) and retry once instead of
-        killing the service; a second failure still raises.
+        killing the service; brief connection/502-504 errors during a panel
+        restart also retry a couple of times before failing closed.
         """
-        try:
-            return self._request_once(path, body)
-        except PanelError as exc:
-            message = str(exc)
-            if (not self._logged_in or not message.startswith('panel HTTP ')
-                    or message[len('panel HTTP '):] not in ('401', '403', '404')):
+        relogged = False
+        for attempt in range(self._transient_retries + 1):
+            try:
+                return self._request_once(path, body)
+            except PanelError as exc:
+                message = str(exc)
+                if (self._logged_in and not relogged and message.startswith('panel HTTP ')
+                        and message[len('panel HTTP '):] in ('401', '403', '404')):
+                    relogged = True
+                    self.login(two_factor_code=self._two_factor_code)
+                    return self._request_once(path, body)
+                if attempt < self._transient_retries and self._is_transient_error(exc):
+                    time.sleep(self._retry_delay * (attempt + 1))
+                    continue
                 raise
-            self.login(two_factor_code=self._two_factor_code)
-            return self._request_once(path, body)
 
     def _fetch_csrf_token(self):
         token = self._request_once('csrf-token').get('obj')

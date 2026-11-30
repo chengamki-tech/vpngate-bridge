@@ -7,7 +7,7 @@ from pathlib import Path
 from unittest.mock import patch
 from vpngate_bridge.fetcher import Candidate
 from vpngate_bridge.probe import ClassificationError, ProbeError
-from vpngate_bridge.scanner import filter_countries, scan, scan_ranked, scan_socks5
+from vpngate_bridge.scanner import filter_countries, prescreen_tcp, scan, scan_ranked, scan_socks5
 from vpngate_bridge.selection import Blacklist, Measurement
 from vpngate_bridge.socks5 import SocksExit
 
@@ -128,4 +128,44 @@ class ScannerTests(unittest.TestCase):
             with patch('vpngate_bridge.scanner.probe', side_effect=canceled_probe):
                 self.assertEqual(scan({'JP': [candidate]}, Gateway(), None, (), 1,
                                       blacklist=blacklist, now=100, stop_event=stop), {})
+            self.assertEqual(blacklist.active(100), [])
+
+    def test_prescreen_tcp_drops_unreachable_tcp_and_promotes_working_alt(self):
+        dead_tcp = Candidate('8.8.8.8', 'JP', 100, 1, 'proto tcp\nremote 8.8.8.8 1442\n')
+        dead_tcp_with_udp = Candidate(
+            '1.1.1.1', 'JP', 100, 1,
+            'proto tcp\nremote 1.1.1.1 1442\n',
+            alt_configs=('proto udp\nremote 1.1.1.1 1645\n',),
+        )
+        live_tcp = Candidate('9.9.9.9', 'JP', 100, 1, 'proto tcp\nremote 9.9.9.9 443\n')
+        udp_only = Candidate('4.2.2.1', 'JP', 100, 1, 'proto udp\nremote 4.2.2.1 1195\n')
+
+        def fake_connect(host, port, timeout):
+            if (host, port) == ('9.9.9.9', 443):
+                return True
+            raise OSError('connection refused')
+
+        kept = prescreen_tcp(
+            [dead_tcp, dead_tcp_with_udp, live_tcp, udp_only],
+            connector=fake_connect,
+        )
+        self.assertEqual([c.ip for c in kept], ['9.9.9.9', '1.1.1.1', '4.2.2.1'])
+        self.assertIn('proto udp', kept[1].config)
+        self.assertEqual(kept[1].alt_configs, ())
+
+    def test_scan_ranked_falls_back_to_alt_protocol_before_blacklisting(self):
+        with tempfile.TemporaryDirectory() as directory:
+            blacklist = Blacklist(Path(directory) / 'blacklist.sqlite')
+            cand = Candidate(
+                '8.8.8.8', 'JP', 100, 1,
+                'proto udp\nremote 8.8.8.8 1645\n',
+                alt_configs=('proto tcp\nremote 8.8.8.8 1442\n',),
+            )
+            win = Measurement('JP', 'JP', '8.8.4.4', False, (100,) * 3, 100_000_000, 100)
+            with patch('vpngate_bridge.scanner.probe', side_effect=[ProbeError('udp blocked'), win]):
+                ranked = scan_ranked({'JP': [cand]}, Gateway(), 'key', (),
+                                     blacklist=blacklist, now=100, prescreen=False)
+            self.assertEqual(len(ranked), 1)
+            self.assertIn('proto tcp', ranked[0][0].config)
+            self.assertEqual(ranked[0][0].alt_configs, ())
             self.assertEqual(blacklist.active(100), [])

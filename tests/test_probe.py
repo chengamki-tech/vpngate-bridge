@@ -33,7 +33,7 @@ class ProbeTests(unittest.TestCase):
         with patch('vpngate_bridge.probe.subprocess.run', side_effect=outputs), patch('vpngate_bridge.probe.urllib.request.urlopen', return_value=Response(meta)) as request:
             self.assertEqual(probe('JP', 1, 'gateway:1080', None).exit_ip, '8.8.8.8')
             self.assertIn('whatsmyip.now', request.call_args.args[0].full_url)
-            self.assertEqual(request.call_args.args[0].get_header('User-agent'), 'vpngate-bridge/0.1')
+            self.assertEqual(request.call_args.args[0].get_header('User-agent'), 'vpngate-bridge/1.0.0')
         meta.pop('is_hosting')
         with patch('vpngate_bridge.probe.subprocess.run', side_effect=[SimpleNamespace(stdout=b'8.8.8.8\n0.1') for _ in range(3)]), patch('vpngate_bridge.probe.urllib.request.urlopen', return_value=Response(meta)):
             with self.assertRaises(ProbeError): probe('JP', 1, 'gateway:1080', None)
@@ -58,3 +58,16 @@ class ProbeTests(unittest.TestCase):
         for bad in (('', 'pass'), ('user', ''), (None, 'pass')):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 probe('US', 0, 'proxy.example.com:1080', 'private-key', proxy_auth=bad)
+
+    def test_https_proxy_scheme_uses_https_proxy_flag_and_rejects_unknown_scheme(self):
+        meta = {'ip': '8.8.8.8', 'is_datacenter': False, 'location': {'country_code': 'US'}}
+        responses = [b'8.8.8.8\n0.200', b'8.8.8.8\n0.300', b'8.8.8.8\n0.400', b'1000000']
+        with patch('vpngate_bridge.probe.subprocess.run', side_effect=[SimpleNamespace(stdout=x) for x in responses]) as run, \
+                patch('vpngate_bridge.probe.urllib.request.urlopen', return_value=Response(meta)):
+            result = probe('US', 0, 'proxy.example.com:8443', 'private-key',
+                           proxy_auth=('user', 'pass'), proxy_scheme='https')
+        self.assertEqual(result.exit_ip, '8.8.8.8')
+        command = run.call_args_list[0].args[0]
+        self.assertEqual(command[7:11], ['--proxy', 'https://proxy.example.com:8443', '--proxy-user', 'user:pass'])
+        with self.assertRaises(ValueError):
+            probe('US', 0, 'proxy.example.com:8443', 'private-key', proxy_scheme='http')

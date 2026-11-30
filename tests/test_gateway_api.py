@@ -610,6 +610,20 @@ class Socks5PoolApiTests(unittest.TestCase):
         status, body = self.request(base, '/socks5-exits')
         self.assertEqual((status, body['error']), (503, 'socks5_unconfigured'))
 
+    def test_add_and_list_https_proxy_exits(self):
+        base = self.start_server()
+        status, body = self.request(base, '/socks5-exits', 'POST', {'exits': [
+            {'proxyUrl': 'https://tok:secret@proxy.example.com:8443', 'country': 'US',
+             'region': 'WA', 'city': 'Seattle'},
+        ]})
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body['added'], ['us-wa-seattle-01'])
+        status, listed = self.request(base, '/socks5-exits')
+        self.assertEqual(status, 200)
+        self.assertNotIn('secret', json.dumps(listed))
+        self.assertEqual(listed['exits'][0]['scheme'], 'https')
+        self.assertEqual(listed['exits'][0]['port'], 8443)
+
 
 if __name__ == '__main__':
     unittest.main()

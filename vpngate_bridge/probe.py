@@ -8,6 +8,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+from . import __version__
 from .selection import Measurement, score
 
 
@@ -19,9 +20,15 @@ class ClassificationError(ProbeError):
     """Unavailable metadata rejects a candidate without proving its subnet is bad."""
 
 
-def _curl(proxy, url, output, format_string, *, proxy_auth=None):
+def _curl(proxy, url, output, format_string, *, proxy_auth=None, proxy_scheme='socks5h'):
+    if proxy_scheme == 'socks5h':
+        proxy_args = ['--socks5-hostname', proxy]
+    elif proxy_scheme == 'https':
+        proxy_args = ['--proxy', 'https://' + proxy]
+    else:
+        raise ValueError('unsupported proxy scheme')
     command = ['curl', '--disable', '--silent', '--show-error', '--fail', '--noproxy', '',
-               '--socks5-hostname', proxy, '--proto', '=https', '--connect-timeout', '10',
+               *proxy_args, '--proto', '=https', '--connect-timeout', '10',
                '--max-time', '10', '--max-filesize', '1048576', '--output', output,
                '--write-out', format_string, url]
     if proxy_auth is not None:
@@ -29,7 +36,7 @@ def _curl(proxy, url, output, format_string, *, proxy_auth=None):
         if not isinstance(user, str) or not user or not isinstance(password, str) or not password:
             raise ValueError('invalid proxy credentials')
         # Credentials travel only in the curl argv, never in a log line or error.
-        # Index 9 is just after the '--socks5-hostname' value at index 8.
+        # Index 9 is just after the proxy flag's value at index 8.
         command[9:9] = ['--proxy-user', user + ':' + password]
     try:
         result = subprocess.run(command, check=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=11)
@@ -38,7 +45,9 @@ def _curl(proxy, url, output, format_string, *, proxy_auth=None):
         raise ProbeError('gateway request failed') from exc
 
 
-def probe(expected_country, uptime_ms, proxy, api_key, *, proxy_auth=None):
+def probe(expected_country, uptime_ms, proxy, api_key, *, proxy_auth=None, proxy_scheme='socks5h'):
+    if proxy_scheme not in ('socks5h', 'https'):
+        raise ValueError('unsupported proxy scheme')
     if not re.fullmatch(r'[A-Za-z0-9.-]+:[0-9]{1,5}', proxy) or not 1 <= int(proxy.rsplit(':', 1)[1]) <= 65535:
         raise ValueError('invalid SOCKS address')
     if not isinstance(expected_country, str) or not re.fullmatch(r'[A-Z]{2}', expected_country):
@@ -53,7 +62,8 @@ def probe(expected_country, uptime_ms, proxy, api_key, *, proxy_auth=None):
     for _ in range(3):
         try:
             # The first line is curl's body; the last is its end-to-end time.
-            body = _curl(proxy, 'https://api.ipify.org/', '-', '\n%{time_total}', proxy_auth=proxy_auth)
+            body = _curl(proxy, 'https://api.ipify.org/', '-', '\n%{time_total}',
+                         proxy_auth=proxy_auth, proxy_scheme=proxy_scheme)
             address, elapsed = body.splitlines()
             address = str(ipaddress.ip_address(address))
             seconds = float(elapsed)
@@ -71,7 +81,7 @@ def probe(expected_country, uptime_ms, proxy, api_key, *, proxy_auth=None):
     else:
         url = 'https://whatsmyip.now/api/v1/lookup/' + ips[0]
     try:
-        request = urllib.request.Request(url, headers={'User-Agent': 'vpngate-bridge/0.1'})
+        request = urllib.request.Request(url, headers={'User-Agent': f'vpngate-bridge/{__version__}'})
         with urllib.request.urlopen(request, timeout=10) as response:
             payload = response.read(65537)
         if len(payload) > 65536:
@@ -98,7 +108,8 @@ def probe(expected_country, uptime_ms, proxy, api_key, *, proxy_auth=None):
     if score(preliminary) is None:
         raise ProbeError('exit did not meet country, hosting, latency or address requirements')
     try:
-        speed = float(_curl(proxy, 'https://speed.cloudflare.com/__down?bytes=1000000', '/dev/null', '%{speed_download}', proxy_auth=proxy_auth)) * 8
+        speed = float(_curl(proxy, 'https://speed.cloudflare.com/__down?bytes=1000000', '/dev/null',
+                            '%{speed_download}', proxy_auth=proxy_auth, proxy_scheme=proxy_scheme)) * 8
         if not math.isfinite(speed) or speed <= 0:
             raise ValueError('invalid speed')
     except (ValueError, TypeError) as exc:

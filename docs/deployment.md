@@ -1,6 +1,8 @@
-# Experimental Linux deployment
+# Deployment and Operations (v1.0.0)
 
-The service joins discovery, measured selection, gateway activation, stable private routing, sing-box leases, subscriptions, dynamic client-roster reconciliation and the ten-minute healer. It is not production-ready: crashed bridge epochs require reconciliation before another start. A normally stopped epoch may start again only if its final snapshot validated and closed it clean; otherwise it stays unconfirmed and also requires reconciliation. Do not delete the ledger to bypass that check. The systemd template deliberately uses `Restart=no`.
+The service joins VPNGate discovery (with mirror failover, dual TCP/UDP extraction, and concurrent TCP pre-screening), measured selection, gateway activation, stable private routing, sing-box leases, authenticated subscriptions, dynamic client-roster reconciliation, panel short-restart recovery, and the configurable healer.
+
+On normal shutdown, the final stats snapshot validates and closes the accounting epoch cleanly. After a hard bridge loss without a final snapshot, the next start recovers automatically by closing the lost epoch at its last recorded counter sample and syncing the panel. The systemd unit keeps `Restart=no` with `RestartForceExitStatus=75` so temporary startup unavailability retries safely while unexpected errors remain visible.
 
 ## Prerequisites
 
@@ -37,11 +39,13 @@ The state directory must be private (0700). `subscription.key` persists the HMAC
 
 `routes.json` records current private SOCKS endpoints and public country ports. Each gateway is limited to 0.5 CPU and 128 MiB by default. `--max-countries`, `--max-exits` and `--max-exits-per-country` each default to 0 (unlimited): set them to cap how many active countries, total exits, or exits per country the operator allows. A country can host more than one VPNGate relay: the first keeps the bare country code as its exit id (e.g. `JP`), further relays get slot ids `jp-vg-02`, `jp-vg-03`, ... with their own ports; a replacement always keeps its slot's id and ports. The bridge has a read-only root filesystem, no Linux capabilities, the controller's UID/GID, one CPU, 256 MiB and 128 PIDs. The private TCP router caps streams at 256. Static SOCKS5 exits are relayed through it too: sing-box dials a stable private port with no credentials and the router logs in to the proxy, so swapping or healing a SOCKS5 exit only retargets that port (the exit set sing-box serves is unchanged, so it is not rebuilt and clients on other exits stay connected; streams through the replaced exit are closed). Proxy credentials therefore never appear in sing-box's config.
 
-Initial discovery probes the live list serially and may take several minutes. If no country qualifies, startup exits without opening bridge listeners. The initial country set is discovered dynamically; healing can remove or reactivate those countries without changing their subscriptions. Pass `--countries US` (comma-separated, e.g. `--countries US,CA`) to restrict discovery to specific countries; without it every discovered country is scanned. The service polls 3x-ui clients every five seconds. An added, removed, expired or identity-changed client ends the current accounted generation and opens a reconciled generation without changing the loopback subscription listener; cached links remain unchanged only while client identity/subscription ID remains unchanged. Discovery of additional countries during runtime still requires the service to be restarted.
+Initial discovery runs concurrent TCP pre-screening across candidate TCP ports before probing remaining relays serially, avoiding multi-minute stalls on dead TCP relays. If no country qualifies, startup exits with code `75` without opening bridge listeners (`systemd` retries every 5 minutes). Pass `--countries US` (comma-separated, e.g. `--countries US,CA`) to restrict discovery to specific countries; without it every discovered country is scanned. Set `VGB_VPNGATE_MIRRORS` (comma-separated origin URLs) to customize fallback VPNGate mirrors in addition to `sites.aspx` and built-in mirrors.
 
-## Static SOCKS5 exits
+The service polls 3x-ui clients every five seconds. Transient network/`502`–`504` errors retry briefly, expired sessions (`401`/`403`/`404`) re-authenticate automatically, and longer short panel restarts pause bridge admission cleanly and wait for panel recovery without dropping active OpenVPN gateways. An added, removed, expired or identity-changed client ends the current accounted generation and opens a reconciled generation without changing the loopback subscription listener; cached links remain unchanged while client identity/subscription ID remains unchanged.
 
-Pass `--socks5-exits /etc/vpngate-bridge/socks5-exits.json` to activate static SOCKS5 proxies as exits alongside VPNGate relays. The file must be a regular file at mode 0600 holding a JSON list of `{id, country, region, city, proxy_url, hint_exit_ip}` records; `id` is a slug such as `us-wa-tukwila-01`, `proxy_url` is a `socks5h://user:pass@host:port` URL, and `hint_exit_ip` is the last known exit IP (optional, used for blacklist eligibility). Static exits are probed like relays (country, hosting, latency, speed) with uptime always zero, compete on the same score, and appear in every client's subscription with location labels derived from the slug (`us-wa-tukwila-01` → `US-WA-Tukwila-01`). `--countries` filters static exits too. `--max-exits`, `--max-exits-per-country` and `--max-countries` each default to 0 (unlimited); set any of them to cap the operator's own choices. A replacement keeps the dead exit's id and public ports. The healer re-reads the config file on every replacement, so editing it takes effect without restarting the service; adding a brand-new exit id still requires a restart. Build the config from a ur.io pool export with `python3 scripts/build_socks5_exits.py --input us-pool.jsonl --output /etc/vpngate-bridge/socks5-exits.json` — it drops cloud-ASN records and writes the file at mode 0600. Without the flag the service behaves exactly as before. Do not publish the config file: it contains proxy credentials.
+## Static SOCKS5 and HTTPS proxy exits
+
+Pass `--socks5-exits /etc/vpngate-bridge/socks5-exits.json` to activate static `socks5h://` and `https://` (`HTTP CONNECT` over TLS) proxies as exits alongside VPNGate relays. The file must be a regular file at mode `0600` holding a JSON list of `{id, country, region, city, proxy_url, hint_exit_ip}` records; `id` is a slug such as `us-wa-tukwila-01`, `proxy_url` is a `socks5h://user:pass@host:port` or `https://user:pass@host:port` URL, and `hint_exit_ip` is the last known exit IP (optional, used for blacklist eligibility). `GatewayRouter` exposes a local credential-less SOCKS5 listener to sing-box and performs upstream SOCKS5 auth or TLS HTTP `CONNECT` + Basic auth on the controller side, so swapping between VPNGate, SOCKS5, and HTTPS exits never restarts sing-box or exposes proxy credentials in `config.json` or `routes.json`. Static exits are probed like relays (country, hosting, latency, speed) with uptime always zero, compete on the same score, and appear in every client's subscription with location labels derived from the slug (`us-wa-tukwila-01` → `US-WA-Tukwila-01`). `--countries` filters static exits too. `--max-exits`, `--max-exits-per-country` and `--max-countries` each default to `0` (unlimited). A replacement keeps the dead exit's id and public ports. The healer re-reads the config file on every replacement, and exits can also be added or removed via `GET/POST/DELETE /socks5-exits` on the management API. Build the config from a `ur.io` pool export with `python3 scripts/build_socks5_exits.py --input us-pool.jsonl --output /etc/vpngate-bridge/socks5-exits.json` (`--protocol socks5|https|auto`, default `socks5`). Do not publish the config file: it contains proxy credentials.
 
 ## Gateway management API
 
@@ -56,33 +60,38 @@ publicly. Every endpoint except `GET /health` requires
 - `GET /health` — liveness, `{"status": "ok"}`.
 - `GET /gateways` — every country gateway with its exits (id, kind,
   label, region/city, exit IP, VLESS/Hysteria2 ports, status, last
-  measured latency/speed/hosting).
-- `POST /gateways {"country", "sources", "count"}` — build a gateway
+  measured latency/speed/hosting, and `relayHost`/`relayPort` for same-host Xray outbounds).
+- `POST /gateways {"country", "sources", "count"}` — asynchronously
+  starts a gateway build job (`202` with `jobId`, poll `GET /jobs/{id}`)
   for a country (`sources`: `vpngate`, `socks5`, or `both`; `count`
   defaults to 4, capped at `--max-exits-per-country` when that cap is set).
   Each VPNGate relay in a country gets its own slot id and ports (the
   first keeps the bare country code); a swap or healer replacement always
   keeps its slot's id and ports, so subscription links never change.
   Gateways the operator creates are persisted to `gateways.json` next to
-  the other state files and rebuilt on the next start. While that file
-  lists any gateway, automatic discovery is skipped, so the operator's
-  countries and counts are never overridden; delete the file to return to
-  automatic discovery. Candidates are picked and probed with the existing
-  probe + score + blacklist; if none qualifies it answers 409
-  `no_qualified_exit` and creates nothing — never an empty gateway.
+  the other state files and rebuilt on the next start; flag-configured
+  `--countries` and `--socks5-exits` continue discovering any other countries.
+  Candidates are picked and probed with the existing probe + score +
+  blacklist; if none qualifies the job fails with `409` `no_qualified_exit`
+  and creates nothing — never an empty gateway.
 - `GET /gateways/{country}` / `DELETE /gateways/{country}` — inspect or
-  take a country's gateway offline (gateways stopped, ports released).
-- `POST /gateways/{country}/exits/{exitId}/swap` — replace an exit with
-  a same-country standby (same region preferred); the replacement keeps
-  the dead exit's id and ports, so subscription links do not change.
-  409 `no_standby` when no standby qualifies.
+  take a country's gateway offline (cancels any in-flight create job for
+  that country, stops gateways, releases ports).
+- `POST /gateways/{country}/exits/{exitId}/swap` — asynchronously replace
+  an exit with a same-country standby (`202` with `jobId`; same region
+  preferred); the replacement keeps the dead exit's id and ports, so
+  subscription links do not change. Fails with `409` `no_standby` when no
+  standby qualifies.
 - `POST /gateways/{country}/exits/{exitId}/enable {"enable": bool}` —
-  disable or re-enable one exit.
+  synchronously disable (`200`) or asynchronously re-enable (`202` job) one exit.
+- `GET /jobs` / `GET /jobs/{id}` — inspect running or completed background jobs.
+- `GET /socks5-exits` / `POST /socks5-exits` / `DELETE /socks5-exits/{id}` —
+  list, validate/add (`socks5h://`, `socks5://` normalized to `socks5h://`,
+  and `https://`), or delete idle static proxy exits in `socks5-exits.json`.
 - `GET /subscription` — the currently rendered per-client subscription
   contents (the same base64 link lists the subscription endpoint
   serves). The API never accepts a raw IP as an exit: probing cannot be
-  bypassed, and the healer's 10-minute check / 2-consecutive-failures
-  rule is unchanged.
+  bypassed, and the healer's health check policy is unchanged.
 
 ## Deployment templates
 

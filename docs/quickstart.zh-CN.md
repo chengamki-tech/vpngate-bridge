@@ -1,6 +1,6 @@
-# 快速上手（中文）
+# 快速上手（中文，v1.0.0）
 
-> 实验性项目，不是生产就绪。VPNGate 节点由志愿者运营，会记录连接元数据；"非 hosting" 不代表一定是住宅 IP。
+> 注意：VPNGate 节点由志愿者运营，会记录连接元数据；"非 hosting" 不代表一定是住宅 IP。
 
 ## 准备
 
@@ -16,7 +16,7 @@ cd vpngate-bridge
 sudo bash scripts/install.sh --domain bridge.example.com --email you@example.com
 ```
 
-脚本会：安装 Docker 和依赖 → 构建网关与 sing-box 镜像 → 启动只监听本机的 3x-ui 面板（只存用户，不开任何入站）→ 申请 Let's Encrypt 证书 → 配置 nginx 的 HTTPS 订阅 → 创建第一个用户 `user1` → 启动 systemd 服务 `vpngate-bridge`。重复执行是安全的，不会覆盖已有密码和数据。
+脚本会：安装 Docker 和依赖 → 构建网关与 sing-box 镜像 → 启动只监听本机的 3x-ui 面板（只存用户，不开任何入站）→ 申请 Let's Encrypt 证书 → 配置 nginx 的 HTTPS 订阅 → 创建第一个用户 `user1` → 安装 `vgb` 命令并启动 systemd 服务 `vpngate-bridge`。重复执行是安全的，不会覆盖已有密码和数据。
 
 常用参数：
 
@@ -32,15 +32,20 @@ sudo bash scripts/install.sh --domain bridge.example.com --email you@example.com
 ## 日常使用
 
 ```sh
-vgb status            # 服务状态和当前出口
-vgb logs              # 实时日志
-vgb links             # 每个用户的订阅链接（保密！）
-vgb add-user 小明 50 30  # 新增用户：50 GiB，30 天；0 表示不限
-vgb users             # 用户列表、用量、到期
-vgb doctor            # 环境自检
+vgb status                      # 服务状态和当前出口
+vgb logs                        # 实时日志
+vgb links                       # 每个用户的订阅链接（保密！）
+vgb add-user 小明 50 30         # 新增用户：50 GiB，30 天；0 表示不限
+vgb users                       # 用户列表、用量、到期
+vgb gateways                    # 查看已创建的国家网关、延迟及本地中继端口
+vgb create-gateway US both 2    # 通过管理 API 为指定国家创建网关（异步等待完成）
+vgb swap-exit JP JP             # 立即替换指定出口为同国备用节点
+vgb socks5-list                 # 查看静态 SOCKS5/HTTPS 代理池
+vgb doctor                      # 环境自检
+vgb version                     # 查看版本号 (1.0.0)
 ```
 
-首次扫描会逐个探测节点，通常需要 10–30 分钟；如果一个合格节点都没有，服务以退出码 75 结束，systemd 每 5 分钟自动重试。新增或删除用户后几秒内会自动生效，已有用户的订阅链接不变。
+程序会自动通过 `vpngate.net` 主站及 `sites.aspx` 镜像站容灾拉取节点并提取 TCP/UDP 双协议配置，同时并发预筛可达的 TCP 端口以加速首次扫描。如果一个合格节点都没有，服务以退出码 75 结束，systemd 每 5 分钟自动重试。新增或删除用户后几秒内会自动生效；3x-ui 面板短时重启或会话过期会自动恢复，不会断开已建立的 OpenVPN 网关，已有用户的订阅链接保持不变。
 
 面板只监听本机，需要时用 SSH 隧道访问：
 
@@ -58,5 +63,5 @@ ssh -L 2053:127.0.0.1:2053 root@bridge.example.com
 
 ## 已知限制
 
-- VPNGate 出口支持 TCP 和 UDP 目的地；静态 SOCKS5 出口只支持 TCP。
+- VPNGate 出口支持 TCP 和 UDP 目的地；静态 SOCKS5/HTTPS 代理出口仅支持 TCP。
 - 证书续期后会自动重启服务，重启会重新扫描节点，期间订阅会短暂不可用。

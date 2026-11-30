@@ -52,16 +52,22 @@ class NoQualifiedExit(StartupUnavailable):
     """Startup discovery found no usable exit; no bridge epoch was opened."""
 
 
-def _login(panel, attempts=30, delay=2):
-    # After a reboot the bundled panel container may still be starting.
+def _login(panel, attempts=30, delay=2, stop_event=None):
+    # After a reboot or panel restart the bundled panel container may still be starting.
     for attempt in range(attempts):
+        if stop_event is not None and stop_event.is_set():
+            raise InterruptedError('panel login canceled')
         try:
             panel.login(two_factor_code=os.environ.get('PANEL_2FA_CODE') or None)
             return
         except PanelError as exc:
             if attempt == attempts - 1:
                 raise StartupUnavailable(f'panel login failed: {exc}') from None
-            time.sleep(delay)
+            if stop_event is not None:
+                if stop_event.wait(delay):
+                    raise InterruptedError('panel login canceled') from None
+            else:
+                time.sleep(delay)
 
 
 def parser():
@@ -170,7 +176,7 @@ def serve(args, stop_event):
         if bind is None:
             raise ValueError('Docker network has no IPv4 gateway')
         panel = Panel(os.environ['PANEL_URL'], os.environ['PANEL_USERNAME'], os.environ['PANEL_PASSWORD'])
-        _login(panel)
+        _login(panel, stop_event=stop_event)
         ledger = CounterLedger(args.state_dir / 'meter.sqlite3')
         proto = Path(__file__).resolve().parent.parent / 'bridge' / 'stats.proto'
         recover_bridges(panel, ledger, args.state_dir, proto)
@@ -377,6 +383,14 @@ def serve(args, stop_event):
                         access_path.unlink(missing_ok=True)
                         logging.info('bridge roster changed; reconciled configuration will retry: %s', exc)
                         stop_event.wait(1)
+                    except PanelError as exc:
+                        with current_lock:
+                            current.clear()
+                        access_path.unlink(missing_ok=True)
+                        if stop_event.is_set():
+                            break
+                        logging.warning('panel temporarily unavailable (%s); waiting for panel recovery', exc)
+                        _login(panel, stop_event=stop_event)
                     except ValueError:
                         # The pool emptied between the check and the bridge
                         # start (a gateway was deleted); wait for a gateway

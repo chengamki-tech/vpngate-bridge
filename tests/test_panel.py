@@ -2,6 +2,7 @@ import json
 import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from unittest.mock import patch
 from vpngate_bridge.panel import Panel, PanelError
 
 
@@ -126,3 +127,19 @@ class PanelTests(unittest.TestCase):
         self.assertEqual(Handler.calls[-1][1], {'masterGuid': source, 'traffics': [{'email': 'alice@example.com', 'up': 123, 'down': 456}]})
         with self.assertRaises(ValueError): panel.push_global_totals(source, {'alice@example.com': (-1, 0)})
         with self.assertRaises(ValueError): panel.push_global_totals('invalid', {'alice@example.com': (1, 2)})
+
+    def test_transient_503_and_network_errors_retry_before_succeeding(self):
+        panel = Panel(f'http://127.0.0.1:{self.server.server_port}/prefix/', 'admin', 'secret',
+                      transient_retries=2, retry_delay=0)
+        panel.login()
+        responses = [
+            PanelError('panel network error'),
+            PanelError('panel HTTP 503'),
+            {'success': True, 'obj': Handler.clients},
+        ]
+        with patch.object(panel, '_request_once', side_effect=responses):
+            clients = panel.clients()
+        self.assertEqual([c.email for c in clients], ['alice@example.com'])
+        with patch.object(panel, '_request_once', side_effect=PanelError('panel network error')):
+            with self.assertRaises(PanelError):
+                panel.clients()

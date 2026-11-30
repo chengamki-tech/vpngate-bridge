@@ -1,9 +1,11 @@
 """Stable, host-private TCP endpoints for replacing OpenVPN SOCKS backends."""
 import asyncio
+import base64
 import ipaddress
 import json
 import logging
 import os
+import ssl
 import subprocess
 import tempfile
 import threading
@@ -30,13 +32,14 @@ class GatewayRouter:
     real proxy, so replacing a proxy never changes sing-box's config.
     """
 
-    def __init__(self, host, manifest_path, *, max_connections=256):
+    def __init__(self, host, manifest_path, *, max_connections=256, ssl_context=None):
         address = ipaddress.ip_address(host)
         if address.version != 4 or not address.is_private or address.is_unspecified or address.is_link_local:
             raise ValueError('a local private IPv4 bind address is required')
         if type(max_connections) is not int or max_connections < 1:
             raise ValueError('positive connection limit required')
         self.host, self.path, self.limit = str(address), Path(manifest_path), max_connections
+        self._ssl_context = ssl.create_default_context() if ssl_context is None else ssl_context
         self._sources = {self.host}
         if not address.is_loopback:
             try:
@@ -167,10 +170,15 @@ class GatewayRouter:
             if route is None or len(self._connections) >= self.limit:
                 return
             self._connections[writer] = (code, None)
-            remote_reader, upstream = await asyncio.wait_for(
-                asyncio.open_connection(route.socks_host, route.socks_port), timeout=10)
-            if route.kind == 'socks5':
-                await asyncio.wait_for(self._socks5_handshake(route, reader, writer, remote_reader, upstream), timeout=10)
+            if route.kind == 'socks5' and getattr(route, 'proxy_scheme', 'socks5h') == 'https':
+                remote_reader, upstream = await asyncio.wait_for(
+                    self._https_handshake(route, reader, writer), timeout=10)
+            else:
+                remote_reader, upstream = await asyncio.wait_for(
+                    asyncio.open_connection(route.socks_host, route.socks_port), timeout=10)
+                if route.kind == 'socks5':
+                    await asyncio.wait_for(
+                        self._socks5_handshake(route, reader, writer, remote_reader, upstream), timeout=10)
             if self._routes.get(code) != route or writer.is_closing():
                 return
             self._connections[writer] = (code, upstream)
@@ -186,7 +194,7 @@ class GatewayRouter:
                     await destination.drain()
 
             await asyncio.gather(pump(reader, upstream), pump(remote_reader, writer))
-        except (OSError, asyncio.TimeoutError, asyncio.IncompleteReadError) as exc:
+        except (OSError, asyncio.TimeoutError, asyncio.IncompleteReadError, asyncio.LimitOverrunError, UnicodeDecodeError) as exc:
             logging.warning('private gateway relay failed: %s (errno=%s)', type(exc).__name__, getattr(exc, 'errno', None))
         finally:
             self._connections.pop(writer, None)
@@ -221,6 +229,70 @@ class GatewayRouter:
             raise UpstreamRefused('SOCKS5 proxy offered no usable method')
         writer.write(b'\x05\x00')
         await writer.drain()
+
+    async def _https_handshake(self, route, reader, writer):
+        """Translate sing-box's local SOCKS5 CONNECT into an HTTPS proxy CONNECT."""
+        version, count = await _read_exact(reader, 2)
+        methods = await _read_exact(reader, count)
+        if version != 5 or 0 not in methods:
+            writer.write(b'\x05\xff')
+            await writer.drain()
+            raise UpstreamRefused('client offered no usable SOCKS5 method')
+        writer.write(b'\x05\x00')
+        await writer.drain()
+
+        ver, cmd, _, atyp = await _read_exact(reader, 4)
+        if ver != 5:
+            raise UpstreamRefused('invalid SOCKS5 request version')
+        if cmd != 1:
+            writer.write(b'\x05\x07\x00\x01\x00\x00\x00\x00\x00\x00')
+            await writer.drain()
+            raise UpstreamRefused('HTTPS proxy supports TCP CONNECT only')
+        if atyp == 1:
+            target_host = str(ipaddress.IPv4Address(await _read_exact(reader, 4)))
+        elif atyp == 3:
+            length = (await _read_exact(reader, 1))[0]
+            target_host = (await _read_exact(reader, length)).decode('ascii')
+        elif atyp == 4:
+            target_host = f'[{ipaddress.IPv6Address(await _read_exact(reader, 16))}]'
+        else:
+            writer.write(b'\x05\x08\x00\x01\x00\x00\x00\x00\x00\x00')
+            await writer.drain()
+            raise UpstreamRefused('unsupported SOCKS5 address type')
+        target_port = int.from_bytes(await _read_exact(reader, 2), 'big')
+        if not 1 <= target_port <= 65535 or any(ord(ch) <= 32 for ch in target_host):
+            raise UpstreamRefused('invalid CONNECT target')
+
+        remote_reader, upstream = await asyncio.open_connection(
+            route.socks_host, route.socks_port,
+            ssl=self._ssl_context, server_hostname=route.socks_host,
+        )
+        try:
+            credentials = base64.b64encode(
+                f'{route.socks_user}:{route.socks_pass}'.encode('utf-8')).decode('ascii')
+            authority = f'{target_host}:{target_port}'
+            connect_req = (
+                f'CONNECT {authority} HTTP/1.1\r\n'
+                f'Host: {authority}\r\n'
+                f'Proxy-Authorization: Basic {credentials}\r\n\r\n'
+            ).encode('ascii')
+            upstream.write(connect_req)
+            await upstream.drain()
+            raw_headers = await remote_reader.readuntil(b'\r\n\r\n')
+            if len(raw_headers) > 16384:
+                raise UpstreamRefused('HTTPS proxy response header too large')
+            status_line = raw_headers.split(b'\r\n', 1)[0].decode('ascii', 'replace')
+            parts = status_line.split(' ', 2)
+            if len(parts) < 2 or not parts[0].startswith('HTTP/1.') or parts[1] != '200':
+                writer.write(b'\x05\x01\x00\x01\x00\x00\x00\x00\x00\x00')
+                await writer.drain()
+                raise UpstreamRefused('HTTPS proxy rejected CONNECT')
+        except BaseException:
+            upstream.close()
+            raise
+        writer.write(b'\x05\x00\x00\x01\x00\x00\x00\x00\x00\x00')
+        await writer.drain()
+        return remote_reader, upstream
 
     async def _shutdown(self):
         self._routes.clear()

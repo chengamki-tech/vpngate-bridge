@@ -10,17 +10,36 @@ usage() {
   cat <<'USAGE'
 Usage: vgb COMMAND
 
-  status                  service state and active exits
-  logs                    follow the service log
-  links                   client subscription URLs (secret)
-  users                   list clients with usage and expiry
-  add-user NAME [GB] [DAYS]  add a client (quota GiB / validity days, 0 = unlimited)
-  doctor                  preflight checks
+  status                         service state and active exits
+  logs                           follow the service log
+  links                          client subscription URLs (secret)
+  users                          list clients with usage and expiry
+  add-user NAME [GB] [DAYS]      add a client (quota GiB / validity days, 0 = unlimited)
+  gateways                       list managed gateways and relay ports
+  create-gateway CC [SRC] [N]    create a gateway (SRC: both|vpngate|socks5, default both)
+  delete-gateway CC              remove a country gateway
+  swap-exit CC EXIT_ID           replace an exit with a same-country standby
+  enable-exit CC EXIT_ID         re-enable a disabled exit
+  disable-exit CC EXIT_ID        disable an active exit
+  socks5-list                    list static SOCKS5/HTTPS exits in the pool
+  doctor                         preflight checks
   reconcile [--accept-last-sample --reason TEXT] | reconcile --audit
-                          after a hard crash: close the lost epoch (audited)
-  start | stop | restart  control the service
+                                 after a hard crash: close the lost epoch (audited)
+  start | stop | restart         control the service
+  version                        show installed version
 USAGE
 }
+
+case "${1:-}" in
+  -h|--help|help|"") usage; exit 0 ;;
+  version|--version|-V)
+    if [ -d "$PREFIX" ]; then
+      cd "$PREFIX"
+    fi
+    python3 -m vpngate_bridge.cli version
+    exit 0
+    ;;
+esac
 
 [ "$(id -u)" -eq 0 ] || { echo "vgb: run as root" >&2; exit 1; }
 
@@ -56,6 +75,25 @@ PY
     load_env
     python3 -m vpngate_bridge.setup_panel --wait 5 --add-client "$2" --total-gb "${3:-0}" --days "${4:-0}"
     ;;
+  gateways|socks5-list)
+    load_env
+    python3 -m vpngate_bridge.cli "$1"
+    ;;
+  create-gateway)
+    [ -n "${2:-}" ] || { usage >&2; exit 2; }
+    load_env
+    python3 -m vpngate_bridge.cli create-gateway "$2" --sources "${3:-both}" --count "${4:-4}"
+    ;;
+  delete-gateway)
+    [ -n "${2:-}" ] || { usage >&2; exit 2; }
+    load_env
+    python3 -m vpngate_bridge.cli delete-gateway "$2"
+    ;;
+  swap-exit|enable-exit|disable-exit)
+    [ -n "${2:-}" ] && [ -n "${3:-}" ] || { usage >&2; exit 2; }
+    load_env
+    python3 -m vpngate_bridge.cli "$1" "$2" "$3"
+    ;;
   doctor)
     load_env
     python3 -m vpngate_bridge.doctor --network "$VGB_NETWORK" --hostname "$VGB_HOSTNAME" \
@@ -67,6 +105,5 @@ PY
     python3 -m vpngate_bridge.reconcile --state-dir "$STATE" "$@"
     ;;
   start|stop|restart) systemctl "$1" vpngate-bridge ;;
-  -h|--help|help|"") usage ;;
   *) usage >&2; exit 2 ;;
 esac

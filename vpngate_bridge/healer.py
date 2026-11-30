@@ -18,10 +18,14 @@ COOLDOWN = 1800
 def check_route(route):
     try:
         proxy_auth = None
+        kwargs = {}
         if getattr(route, 'kind', 'vpngate') == 'socks5':
             proxy_auth = (route.socks_user, route.socks_pass)
+            scheme = getattr(route, 'proxy_scheme', 'socks5h')
+            if scheme != 'socks5h':
+                kwargs['proxy_scheme'] = scheme
         body = _curl(f'{route.socks_host}:{route.socks_port}', 'https://api.ipify.org/', '-', '\n%{time_total}',
-                     proxy_auth=proxy_auth)
+                     proxy_auth=proxy_auth, **kwargs)
         address, elapsed = body.splitlines()
         duration = float(elapsed)
         return str(ipaddress.ip_address(address)) == route.exit_ip and 0 <= duration <= 10

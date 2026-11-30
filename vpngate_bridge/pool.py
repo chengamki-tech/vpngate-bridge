@@ -27,6 +27,7 @@ class ActiveRoute:
     label: str = None
     socks_user: str = None
     socks_pass: str = None
+    proxy_scheme: str = 'socks5h'
 
     def __post_init__(self):
         exit_id = self.exit_id if self.exit_id is not None else self.country
@@ -36,6 +37,8 @@ class ActiveRoute:
         object.__setattr__(self, 'label', self.label if self.label is not None else label_from_slug(exit_id))
         if self.kind not in ('vpngate', 'socks5'):
             raise ValueError('invalid route kind')
+        if self.proxy_scheme not in ('socks5h', 'https'):
+            raise ValueError('invalid proxy scheme')
 
 
 class GatewayPool:
@@ -177,8 +180,10 @@ class GatewayPool:
             endpoint = context.__enter__()
             try:
                 if socks5:
-                    measurement = probe(country, 0, endpoint, self.api_key,
-                                        proxy_auth=(candidate.username, candidate.password))
+                    kwargs = {'proxy_auth': (candidate.username, candidate.password)}
+                    if candidate.proxy_scheme != 'socks5h':
+                        kwargs['proxy_scheme'] = candidate.proxy_scheme
+                    measurement = probe(country, 0, endpoint, self.api_key, **kwargs)
                 else:
                     measurement = probe(candidate.country, candidate.uptime_ms, endpoint, self.api_key)
                 exit_ip = ipaddress.ip_address(measurement.exit_ip)
@@ -202,7 +207,8 @@ class GatewayPool:
                         raise ValueError('invalid SOCKS5 endpoint')
                     route = ActiveRoute(country, server_ip, str(exit_ip), host, int(port), vless_port, hy2_port,
                                         exit_id=exit_id, kind='socks5', region=candidate.region, city=candidate.city,
-                                        socks_user=candidate.username, socks_pass=candidate.password)
+                                        socks_user=candidate.username, socks_pass=candidate.password,
+                                        proxy_scheme=candidate.proxy_scheme)
                 else:
                     ip = ipaddress.ip_address(host)
                     if ip.version != 4 or not ip.is_private or ip.is_loopback or ip.is_link_local or not 1 <= int(port) <= 65535:

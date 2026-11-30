@@ -1,0 +1,11 @@
+# Changelog
+
+## v1.0.0 (2026-11-30)
+
+### Added
+- **VPNGate mirror failover & dual-protocol extraction** (`vpngate_bridge.fetcher`): automatic failover to official mirrors discovered from `sites.aspx`, `VGB_VPNGATE_MIRRORS`, and fallback mirrors; extracts both TCP and UDP OpenVPN ports from VPNGate's `/cn/` table and attaches alternate protocol configs to `Candidate.alt_configs`.
+- **Concurrent TCP pre-screening & protocol fallback** (`vpngate_bridge.scanner`): `prescreen_tcp` concurrently checks TCP OpenVPN reachability before launching Docker containers, and `scan_ranked` falls back across `alt_configs` before blacklisting a `/24` subnet.
+- **HTTPS proxy exit support** (`socks5.py`, `probe.py`, `pool.py`, `router.py`, `healer.py`, `gateway_api.py`, `scripts/build_socks5_exits.py`): supports `https://user:pass@host:port` exits alongside `socks5h://`, bridging local credential-less SOCKS5 from `sing-box` to TLS `HTTP CONNECT` with `Proxy-Authorization: Basic` inside `GatewayRouter`.
+- **Async Gateway Management API & SOCKS5 pool endpoints** (merged `fix/gateway-locks-socks5`): `202` async jobs (`/jobs/{id}`), `/socks5-exits` list/add/delete endpoints, `relayHost`/`relayPort` reporting per active exit, and coexistence of saved `gateways.json` with `--countries`/`--socks5-exits`.
+- **Panel short-restart tolerance** (`panel.py`, `service.py`): retries transient network/`502`–`504` errors, refreshes expired sessions, and pauses bridge admission cleanly during short panel restarts without dropping active OpenVPN gateways.
+- **Packaging & unified CLI** (`pyproject.toml`, `vpngate_bridge.cli`, `scripts/vgb`): added `v1.0.0` package metadata, `vpngate-bridge` console entry points, and `vgb` gateway/pool/version subcommands.

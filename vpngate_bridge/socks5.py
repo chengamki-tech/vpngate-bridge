@@ -78,6 +78,31 @@ class SocksExit:
     username: str
     password: str
     hint_exit_ip: str = ''
+    proxy_scheme: str = 'socks5h'
+
+    def __post_init__(self):
+        if self.proxy_scheme not in ('socks5h', 'https'):
+            raise ValueError('proxy scheme must be socks5h or https')
+
+
+def parse_exit_proxy_url(url, *, allowed_schemes=('socks5h', 'https')):
+    """Split a ``socks5h://`` or ``https://`` ``user:pass@host:port`` URL.
+
+    Returns ``(scheme, host, port, username, password)``. Never log the result.
+    """
+    if not isinstance(url, str) or not url:
+        raise ValueError('invalid proxy URL')
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme not in allowed_schemes or parsed.path or parsed.query or parsed.fragment:
+        raise ValueError('proxy URL must use socks5h or https without path, query or fragment')
+    if not parsed.hostname or parsed.port is None or not 1 <= parsed.port <= 65535:
+        raise ValueError('proxy URL requires a host and a port 1-65535')
+    username = urllib.parse.unquote(parsed.username) if parsed.username else ''
+    password = urllib.parse.unquote(parsed.password) if parsed.password else ''
+    if not username or not password:
+        raise ValueError('proxy URL requires a username and password')
+    host = parsed.hostname.lower()
+    return parsed.scheme, host, parsed.port, username, password
 
 
 def parse_proxy_url(url):
@@ -86,19 +111,8 @@ def parse_proxy_url(url):
     Returns ``(host, port, username, password)``. The URL must carry a
     non-empty username and password; anything else is a load-time error.
     """
-    if not isinstance(url, str) or not url:
-        raise ValueError('invalid proxy URL')
-    parsed = urllib.parse.urlparse(url)
-    if parsed.scheme != 'socks5h' or parsed.path or parsed.query or parsed.fragment:
-        raise ValueError('proxy URL must use the socks5h scheme without path, query or fragment')
-    if not parsed.hostname or parsed.port is None or not 1 <= parsed.port <= 65535:
-        raise ValueError('proxy URL requires a host and a port 1-65535')
-    username = urllib.parse.unquote(parsed.username) if parsed.username else ''
-    password = urllib.parse.unquote(parsed.password) if parsed.password else ''
-    if not username or not password:
-        raise ValueError('proxy URL requires a username and password')
-    host = parsed.hostname.lower()
-    return host, parsed.port, username, password
+    _, host, port, username, password = parse_exit_proxy_url(url, allowed_schemes=('socks5h',))
+    return host, port, username, password
 
 
 def _record(exit_id, record):
@@ -112,14 +126,15 @@ def _record(exit_id, record):
     if not isinstance(region, str) or not isinstance(city, str):
         raise ValueError('exit region and city must be strings')
     proxy_url = record.get('proxy_url')
-    host, port, username, password = parse_proxy_url(proxy_url)
+    scheme, host, port, username, password = parse_exit_proxy_url(proxy_url)
     hint = record.get('hint_exit_ip', '')
     if hint:
         address = ipaddress.ip_address(hint)
         if not address.is_global:
             raise ValueError('hint exit IP must be a public address')
         hint = str(address)
-    return SocksExit(exit_id, country, region, city, host, port, username, password, hint)
+    return SocksExit(exit_id, country, region, city, host, port, username, password, hint,
+                     proxy_scheme=scheme)
 
 
 def load_exits(path):
@@ -157,7 +172,7 @@ def load_exits(path):
         # the credential is what selects the client (and its exit). Two
         # records on the same host:port with different credentials are
         # different exits; only an identical host+port+username is a duplicate.
-        endpoint = (exit_.proxy_host, exit_.proxy_port, exit_.username)
+        endpoint = (exit_.proxy_scheme, exit_.proxy_host, exit_.proxy_port, exit_.username)
         if endpoint in seen_endpoints:
             raise ValueError('duplicate SOCKS5 proxy endpoint')
         if exit_.hint_exit_ip:

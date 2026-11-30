@@ -2,11 +2,103 @@
 import ipaddress
 import logging
 import re
+import socket
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import replace
 
 from .docker_gateway import DirectGateway
 from .probe import ClassificationError, ProbeError, probe
 from .selection import choose, score
+
+_PROTO_RE = re.compile(r'(?im)^\s*proto\s+(udp|tcp(?:-client)?)\b')
+_REMOTE_RE = re.compile(r'(?im)^\s*remote\s+(\S+)\s+(\d+)\b')
+
+
+def _parse_tcp_target(config):
+    proto_match = _PROTO_RE.search(config)
+    remote_match = _REMOTE_RE.search(config)
+    if proto_match is None or remote_match is None:
+        return None
+    if not proto_match.group(1).lower().startswith('tcp'):
+        return None
+    port_str = remote_match.group(2)
+    if not port_str.isdigit() or not 1 <= int(port_str) <= 65535:
+        return None
+    return remote_match.group(1), int(port_str)
+
+
+def _tcp_connect(host, port, timeout):
+    with socket.create_connection((host, port), timeout=timeout):
+        return True
+
+
+def prescreen_tcp(candidates, *, timeout=3.0, max_workers=16, stop_event=None, connector=None):
+    """Concurrently drop unreachable TCP OpenVPN configs before slow Docker probes."""
+    if not candidates:
+        return []
+    connect = _tcp_connect if connector is None else connector
+    parsed = []
+    targets = set()
+    for candidate in candidates:
+        configs = (candidate.config, *getattr(candidate, 'alt_configs', ()))
+        items = [(cfg, _parse_tcp_target(cfg)) for cfg in configs]
+        parsed.append((candidate, items))
+        for _, target in items:
+            if target is not None:
+                targets.add(target)
+    if not targets:
+        return list(candidates)
+
+    reachable = {}
+
+    def check(target):
+        if stop_event is not None and stop_event.is_set():
+            return False
+        host, port = target
+        try:
+            connect(host, port, timeout)
+            return True
+        except OSError:
+            return False
+
+    workers = min(max_workers, len(targets))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = {pool.submit(check, target): target for target in sorted(targets)}
+        for future in as_completed(futures):
+            target = futures[future]
+            try:
+                reachable[target] = bool(future.result())
+            except Exception:
+                reachable[target] = False
+            if stop_event is not None and stop_event.is_set():
+                return []
+
+    verified_list = []
+    unverified_list = []
+    for candidate, items in parsed:
+        kept = []
+        has_verified_tcp = False
+        for cfg, target in items:
+            if target is None:
+                kept.append(cfg)
+            elif reachable.get(target, False):
+                kept.append(cfg)
+                has_verified_tcp = True
+        if not kept:
+            logging.info('candidate %s (%s) skipped: TCP OpenVPN port unreachable', candidate.ip, candidate.country)
+            continue
+        if len(kept) == 1 and kept[0] == candidate.config and not getattr(candidate, 'alt_configs', ()):
+            updated = candidate
+        elif kept == [candidate.config, *getattr(candidate, 'alt_configs', ())]:
+            updated = candidate
+        else:
+            updated = replace(candidate, config=kept[0], alt_configs=tuple(kept[1:]))
+        if has_verified_tcp:
+            verified_list.append(updated)
+        else:
+            unverified_list.append(updated)
+    return verified_list + unverified_list
 
 
 def filter_countries(grouped, countries):
@@ -41,7 +133,7 @@ def _finalise(pairs, source_ips, networks, stop_event=None):
     return kept
 
 
-def scan_ranked(grouped, gateways, api_key, blocked, *, exclude_exits=(), blacklist=None, now=None, stop_event=None):
+def scan_ranked(grouped, gateways, api_key, blocked, *, exclude_exits=(), blacklist=None, now=None, stop_event=None, prescreen=True):
     """Keep qualified runners-up so a stale scan winner does not abort activation."""
     if now is None:
         now = time.time()
@@ -61,31 +153,53 @@ def scan_ranked(grouped, gateways, api_key, blocked, *, exclude_exits=(), blackl
     excluded = {str(ipaddress.ip_address(ip)) for ip in exclude_exits}
     results, sources = [], {}
     for country, candidates in sorted(grouped.items()):
+        eligible = []
         for candidate in candidates:
-            if stop_event is not None and stop_event.is_set():
-                return []
             if candidate.country != country:
                 raise ValueError('candidate country does not match group')
             address = ipaddress.ip_address(candidate.ip)
+            if not any(address in network for network in networks):
+                eligible.append(candidate)
+        if prescreen:
+            eligible = prescreen_tcp(eligible, stop_event=stop_event)
+        for candidate in eligible:
+            if stop_event is not None and stop_event.is_set():
+                return []
+            address = ipaddress.ip_address(candidate.ip)
             if any(address in network for network in networks):
                 continue
-            try:
-                with gateways.open(candidate) as proxy:
-                    result = probe(candidate.country, candidate.uptime_ms, proxy, api_key)
-            except ProbeError as exc:
+            alts = getattr(candidate, 'alt_configs', ())
+            configs = [candidate.config, *alts]
+            accepted = None
+            classification_failed = False
+            for idx, cfg in enumerate(configs):
                 if stop_event is not None and stop_event.is_set():
                     return []
-                logging.info('candidate in %s rejected: %s', country, exc)
-                if not isinstance(exc, ClassificationError):
+                probe_candidate = candidate if (idx == 0 and not alts) else replace(candidate, config=cfg, alt_configs=())
+                try:
+                    with gateways.open(probe_candidate) as proxy:
+                        result = probe(probe_candidate.country, probe_candidate.uptime_ms, proxy, api_key)
+                except ProbeError as exc:
+                    if stop_event is not None and stop_event.is_set():
+                        return []
+                    logging.info('candidate in %s rejected: %s', country, exc)
+                    if isinstance(exc, ClassificationError):
+                        classification_failed = True
+                        break
+                    continue
+                if result.expected_country != country or score(result) is None:
+                    continue
+                accepted = (probe_candidate, result)
+                break
+            if accepted is None:
+                if not classification_failed:
                     reject(candidate)
                 continue
-            if result.expected_country != country or score(result) is None:
-                reject(candidate)
-                continue
+            winning_candidate, result = accepted
             if result.exit_ip in excluded:
                 continue
             results.append(result)
-            sources[id(result)] = candidate
+            sources[id(result)] = winning_candidate
     # A later failure invalidates earlier results from the same relay subnet too.
     pairs = [(sources[id(result)], result) for result in results]
     source_ips = {id(result): sources[id(result)].ip for result in results}
@@ -123,8 +237,11 @@ def scan_socks5(exits, api_key, blocked, *, exclude_exits=(), blacklist=None, no
                 continue
         try:
             with gateway.open(exit) as proxy:
-                result = probe(exit.country, 0, proxy, api_key,
-                               proxy_auth=(exit.username, exit.password))
+                kwargs = {'proxy_auth': (exit.username, exit.password)}
+                scheme = getattr(exit, 'proxy_scheme', 'socks5h')
+                if scheme != 'socks5h':
+                    kwargs['proxy_scheme'] = scheme
+                result = probe(exit.country, 0, proxy, api_key, **kwargs)
         except ProbeError as exc:
             if stop_event is not None and stop_event.is_set():
                 return []

@@ -3,7 +3,15 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
-from vpngate_bridge.socks5 import SocksExit, is_exit_id, is_hostname, label_from_slug, load_exits, parse_proxy_url
+from vpngate_bridge.socks5 import (
+    SocksExit,
+    is_exit_id,
+    is_hostname,
+    label_from_slug,
+    load_exits,
+    parse_exit_proxy_url,
+    parse_proxy_url,
+)
 
 
 def write_config(directory, records, mode=0o600):
@@ -113,3 +121,18 @@ class Socks5Tests(unittest.TestCase):
             os.symlink(target, link)
             with self.assertRaisesRegex(ValueError, 'regular file'):
                 load_exits(link)
+
+    def test_load_exits_and_parse_exit_proxy_url_support_https_exits(self):
+        self.assertEqual(
+            parse_exit_proxy_url('https://user:p%40ss@proxy.example.com:8443'),
+            ('https', 'proxy.example.com', 8443, 'user', 'p@ss'),
+        )
+        with self.assertRaises(ValueError):
+            parse_exit_proxy_url('http://user:pass@proxy.example.com:8080')
+        with tempfile.TemporaryDirectory() as directory:
+            path = write_config(directory, [
+                record('us-ca-la-01', 'https://user:pass@proxy.example.com:8443', region='CA', city='LA'),
+            ])
+            exits = load_exits(path)
+            self.assertEqual(exits[0].proxy_scheme, 'https')
+            self.assertEqual(exits[0].proxy_port, 8443)
