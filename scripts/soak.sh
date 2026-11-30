@@ -10,7 +10,7 @@
 # images are layered on the host's existing ones (no compile on the host).
 set -euo pipefail
 
-HOST="${SOAK_HOST:-testhost}"
+HOST="${SOAK_HOST:?set SOAK_HOST to the ssh host of the test machine}"
 NS="${SOAK_NS:-gwsoak}"
 COUNTRIES="${SOAK_COUNTRIES:-JP}"
 CACHE="${SOAK_CACHE:-$HOME/.cache/vgb-soak}"
