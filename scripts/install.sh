@@ -44,7 +44,7 @@ Usage: install.sh --domain DOMAIN [options]
   --panel-url URL        use an existing bridge-only 3x-ui panel
   --panel-user USER      ... and its username
   --panel-pass PASS      ... and its password (prefer editing panel.env afterwards)
-  --no-firewall          do not touch ufw/firewalld
+  --no-firewall          do not touch ufw/firewalld/iptables
 USAGE
 }
 
@@ -58,6 +58,15 @@ write_panel_env() {
   (umask 077; printf 'PANEL_URL="%s"\nPANEL_USERNAME="%s"\nPANEL_PASSWORD="%s"\n' "$1" "$2" "$3" > "$PANEL_ENV")
 }
 step() { printf '\n==> %s\n' "$*"; }
+iptables_is_filtering() {
+  command -v "$1" >/dev/null && "$1" -S INPUT 2>/dev/null | grep -Eq '^-P INPUT (DROP|REJECT)|-j (DROP|REJECT)'
+}
+iptables_allow() {
+  local tool="$1" proto="$2" dport="$3"
+  if ! "$tool" -C INPUT -p "$proto" --dport "$dport" -j ACCEPT 2>/dev/null; then
+    "$tool" -I INPUT -p "$proto" --dport "$dport" -j ACCEPT
+  fi
+}
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -267,7 +276,7 @@ systemctl enable --now nginx >/dev/null
 systemctl reload nginx
 
 if [ "$FIREWALL" -eq 1 ]; then
-  if command -v ufw >/dev/null && ufw status | grep -q 'Status: active'; then
+  if command -v ufw >/dev/null && ufw status 2>/dev/null | grep -q 'Status: active'; then
     step "Opening firewall ports"
     ufw allow 80/tcp >/dev/null
     ufw allow 443/tcp >/dev/null
@@ -278,6 +287,25 @@ if [ "$FIREWALL" -eq 1 ]; then
     firewall-cmd --permanent --add-service=http --add-service=https >/dev/null
     firewall-cmd --permanent --add-port=20000-60000/tcp --add-port=20000-60000/udp >/dev/null
     firewall-cmd --reload >/dev/null
+  elif iptables_is_filtering iptables || iptables_is_filtering ip6tables; then
+    step "Opening firewall ports"
+    for tool in iptables ip6tables; do
+      if iptables_is_filtering "$tool"; then
+        for port in 80 443 20000:60000; do
+          iptables_allow "$tool" tcp "$port"
+        done
+        iptables_allow "$tool" udp 20000:60000
+      fi
+    done
+    if command -v netfilter-persistent >/dev/null; then
+      netfilter-persistent save >/dev/null 2>&1 || true
+    elif [ -f /etc/iptables/rules.v4 ] || [ -f /etc/iptables/rules.v6 ]; then
+      command -v iptables-save >/dev/null && [ -f /etc/iptables/rules.v4 ] && iptables-save > /etc/iptables/rules.v4 2>/dev/null || true
+      command -v ip6tables-save >/dev/null && [ -f /etc/iptables/rules.v6 ] && ip6tables-save > /etc/iptables/rules.v6 2>/dev/null || true
+    elif [ -f /etc/sysconfig/iptables ] || [ -f /etc/sysconfig/ip6tables ]; then
+      command -v iptables-save >/dev/null && [ -f /etc/sysconfig/iptables ] && iptables-save > /etc/sysconfig/iptables 2>/dev/null || true
+      command -v ip6tables-save >/dev/null && [ -f /etc/sysconfig/ip6tables ] && ip6tables-save > /etc/sysconfig/ip6tables 2>/dev/null || true
+    fi
   fi
 fi
 
