@@ -6,7 +6,7 @@ from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 from vpngate_bridge.fetcher import Candidate
-from vpngate_bridge.probe import ClassificationError, ProbeError
+from vpngate_bridge.probe import ClassificationError, ExitRejected, ProbeError
 from vpngate_bridge.scanner import filter_countries, prescreen_tcp, scan, scan_ranked, scan_socks5
 from vpngate_bridge.selection import Blacklist, Measurement
 from vpngate_bridge.socks5 import SocksExit
@@ -99,7 +99,14 @@ class ScannerTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             blacklist = Blacklist(Path(directory) / 'blacklist.sqlite')
             exits = [socks_exit(), socks_exit('us-wa-tukwila-02', 'proxy2.example.com', '8.8.4.9')]
+            # An unreachable proxy is retried next scan: no /24 is blacklisted and the
+            # exit's neighbours are still probed.
             with patch('vpngate_bridge.scanner.probe', side_effect=ProbeError('unreachable')) as probe:
+                self.assertEqual(scan_socks5(exits, None, (), blacklist=blacklist, now=100), [])
+                self.assertEqual(probe.call_count, 2)
+                self.assertEqual(blacklist.active(100), [])
+            # An ineligible exit condemns its /24, so the neighbour is skipped unprobed.
+            with patch('vpngate_bridge.scanner.probe', side_effect=ExitRejected('hosting')) as probe:
                 self.assertEqual(scan_socks5(exits, None, (), blacklist=blacklist, now=100), [])
                 self.assertEqual(probe.call_count, 1)
                 self.assertEqual(blacklist.active(100), ['8.8.4.0/24'])

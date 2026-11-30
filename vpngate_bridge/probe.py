@@ -16,6 +16,11 @@ class ProbeError(Exception):
     """A candidate could not be verified and must not be advertised."""
 
 
+class ExitRejected(ProbeError):
+    """The exit answered but is not eligible (country, hosting, latency, address): a stable
+    property of its network, unlike a connection failure, which may clear within minutes."""
+
+
 class ClassificationError(ProbeError):
     """Unavailable metadata rejects a candidate without proving its subnet is bad."""
 
@@ -106,7 +111,7 @@ def probe(expected_country, uptime_ms, proxy, api_key, *, proxy_auth=None, proxy
         raise ClassificationError('exit classification invalid response') from None
     preliminary = Measurement(expected_country, country, ips[0], hosting, tuple(latencies), 0, uptime_ms)
     if score(preliminary) is None:
-        raise ProbeError('exit did not meet country, hosting, latency or address requirements')
+        raise ExitRejected('exit did not meet country, hosting, latency or address requirements')
     try:
         speed = float(_curl(proxy, 'https://speed.cloudflare.com/__down?bytes=1000000', '/dev/null',
                             '%{speed_download}', proxy_auth=proxy_auth, proxy_scheme=proxy_scheme)) * 8

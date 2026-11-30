@@ -4,16 +4,19 @@ import socket
 import socketserver
 import tempfile
 import threading
+import time
 import unittest
 import urllib.request
 from contextlib import contextmanager
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from vpngate_bridge.bridge import build_config, Client
 from vpngate_bridge.fetcher import Candidate
 from vpngate_bridge.gateway_api import GatewayManager, gateway_api_server, load_or_create_token
 from vpngate_bridge.pool import ActiveRoute, GatewayPool
+from vpngate_bridge.probe import ExitRejected, ProbeError
 from vpngate_bridge.ports import PortRegistry
 from vpngate_bridge.router import GatewayRouter
 from vpngate_bridge.selection import Blacklist, Measurement
@@ -139,6 +142,17 @@ class MultiVpngateTests(unittest.TestCase):
             thread.join(5)
         self.assertFalse(thread.is_alive())
         self.assertEqual(json.loads(intent_path.read_text()), intents)  # the intent survives for the next start
+
+    def test_a_socks5_connection_failure_does_not_blacklist_its_subnet_but_an_ineligible_exit_does(self):
+        exit_ = SimpleNamespace(hint_exit_ip='8.8.4.4', exit_id='us-wa-tukwila-01', country='US')
+        for error, expected in ((ProbeError('gateway request failed'), []),
+                                (ExitRejected('hosting'), ['8.8.4.0/24'])):
+            with self.subTest(error=type(error).__name__):
+                blacklist = Blacklist(Path(self.tmp.name) / ('bl-%s.sqlite' % type(error).__name__))
+                manager = GatewayManager(self.pool, blacklist, fetcher=lambda: {})
+                with patch.object(self.pool, 'replace', side_effect=error):
+                    self.assertIsNone(manager._try_activate(exit_, 'socks5', ()))
+                self.assertEqual(blacklist.active(time.time()), expected)
 
 
 class Echo(socketserver.BaseRequestHandler):

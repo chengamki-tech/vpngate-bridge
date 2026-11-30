@@ -27,7 +27,7 @@ from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
 from .fetcher import fetch
-from .probe import ClassificationError, ProbeError
+from .probe import ClassificationError, ExitRejected, ProbeError
 from .scanner import scan_ranked, scan_socks5
 from .selection import score
 from .socks5 import parse_exit_proxy_url, read_records, save_records, vpngate_slot_id
@@ -334,7 +334,10 @@ class GatewayManager:
         try:
             return self.pool.replace(candidate, blocked, exit_id=exit_id)
         except ProbeError as exc:
-            if not isinstance(exc, ClassificationError):
+            # A SOCKS5 exit that merely failed to connect is retried later; only
+            # an ineligible one (or any failing VPNGate relay) blacklists its /24.
+            if not isinstance(exc, ClassificationError) and (
+                    kind != 'socks5' or isinstance(exc, ExitRejected)):
                 dead = candidate.hint_exit_ip if kind == 'socks5' else candidate.ip
                 if dead:
                     try:

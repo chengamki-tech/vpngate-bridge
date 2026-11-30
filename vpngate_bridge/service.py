@@ -29,7 +29,7 @@ from .meter import CounterLedger, MeterError
 from .panel import Panel, PanelError
 from .pool import GatewayPool
 from .ports import PortRegistry
-from .probe import ClassificationError, ProbeError
+from .probe import ClassificationError, ExitRejected, ProbeError
 from .coordinator import AccessRevoked
 from .router import GatewayRouter
 from .runtime import open_bridge, recover_bridges
@@ -260,7 +260,8 @@ def serve(args, stop_event):
                     logging.warning('%s %s failed activation; trying next qualified exit: %s',
                                     'country' if kind == 'vpngate' else 'SOCKS5 exit',
                                     candidate.country if kind == 'vpngate' else candidate.exit_id, exc)
-                    if isinstance(exc, ProbeError) and not isinstance(exc, ClassificationError):
+                    if isinstance(exc, ProbeError) and not isinstance(exc, ClassificationError) \
+                            and (kind == 'vpngate' or isinstance(exc, ExitRejected)):
                         dead = candidate.ip if kind == 'vpngate' else candidate.hint_exit_ip
                         if dead:
                             blacklist.add(dead, 'activation probe failed', time.time())

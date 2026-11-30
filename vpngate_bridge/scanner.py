@@ -8,7 +8,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import replace
 
 from .docker_gateway import DirectGateway
-from .probe import ClassificationError, ProbeError, probe
+from .probe import ClassificationError, ExitRejected, ProbeError, probe
 from .selection import choose, score
 
 _PROTO_RE = re.compile(r'(?im)^\s*proto\s+(udp|tcp(?:-client)?)\b')
@@ -246,7 +246,10 @@ def scan_socks5(exits, api_key, blocked, *, exclude_exits=(), blacklist=None, no
             if stop_event is not None and stop_event.is_set():
                 return []
             logging.info('SOCKS5 exit %s rejected: %s', exit.exit_id, exc)
-            if not isinstance(exc, ClassificationError):
+            # Only an ineligible exit condemns its /24 for a day. A connection or
+            # speed-test failure is usually the proxy being briefly down; it is
+            # retried on the next scan instead of blacklisting good neighbours.
+            if isinstance(exc, ExitRejected):
                 reject(exit)
             continue
         if result.expected_country != exit.country or score(result) is None:
