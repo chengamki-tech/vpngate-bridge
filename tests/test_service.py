@@ -240,6 +240,46 @@ class ServiceTests(unittest.TestCase):
         loader = self.healer_cls.call_args.kwargs['socks5_loader']
         self.assertEqual([exit.exit_id for exit in loader()], ['us-wa-tukwila-01'])
 
+    def test_a_saved_gateway_does_not_drop_the_flag_configured_socks5_countries(self):
+        # Regression: one saved gateway made startup skip the --socks5-exits scan,
+        # so a restart dropped every flag-configured country.
+        config_path = self.root / 'socks5-exits.json'
+        config_path.write_text(json.dumps([{'id': 'us-wa-tukwila-01', 'country': 'US', 'region': 'WA',
+                                            'city': 'tukwila',
+                                            'proxy_url': 'socks5h://user:pass@proxy.example.com:1080',
+                                            'hint_exit_ip': '1.0.0.1'}]))
+        os.chmod(config_path, 0o600)
+        self.state.mkdir(mode=0o700, parents=True, exist_ok=True)
+        (self.state / 'gateways.json').write_text(json.dumps(
+            {'JP': {'sources': ['vpngate'], 'target_count': 1}}))
+        self.args = parser().parse_args(['--state-dir', str(self.state), '--network', 'vgb-private',
+                                        '--hostname', 'bridge.test', '--certificate', str(self.root / 'cert.pem'),
+                                        '--key', str(self.root / 'key.pem'), '--subscription-port', '0',
+                                        '--countries', 'US', '--socks5-exits', str(config_path)])
+        self.fake_router_follows_publish()
+        us_measurement = Measurement('US', 'US', '1.0.0.1', False, (100,)*3, 100, 0)
+        socks_exit = SocksExit('us-wa-tukwila-01', 'US', 'WA', 'tukwila', 'proxy.example.com', 1080,
+                               'user', 'pass', '1.0.0.1')
+        stop = threading.Event()
+        content = []
+        owner = threading.current_thread()
+        def tick():
+            access = self.state / 'access.json'
+            if threading.current_thread() is owner and access.exists():
+                state = json.loads(access.read_text())
+                url = 'http://' + state['listen'] + state['subscriptions']['alice']
+                opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                with opener.open(url, timeout=3) as response:
+                    content.append(base64.b64decode(response.read()).decode())
+                stop.set()
+            return [self.client]
+        self.controller.tick.side_effect = tick
+        with patch('vpngate_bridge.service.scan_socks5', return_value=[(socks_exit, us_measurement)]), \
+                patch('vpngate_bridge.gateway_api.scan_ranked', return_value=[]), \
+                patch('vpngate_bridge.pool.probe', return_value=us_measurement):
+            serve(self.args, stop)
+        self.assertIn('US-WA-Tukwila-01-VLESS', content[0])
+
     def test_negative_exit_limits_are_rejected_before_startup(self):
         for flag in ('--max-exits', '--max-exits-per-country', '--max-countries'):
             args = parser().parse_args(['--state-dir', str(self.state), '--network', 'vgb-private',

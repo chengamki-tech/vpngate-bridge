@@ -10,6 +10,7 @@ import json
 import os
 import re
 import stat
+import tempfile
 import urllib.parse
 from dataclasses import dataclass
 from pathlib import Path
@@ -167,3 +168,29 @@ def load_exits(path):
         seen_endpoints.add(endpoint)
         exits.append(exit_)
     return exits
+
+
+def read_records(path):
+    """The raw records of a valid config file, for an edit that rewrites it."""
+    load_exits(path)
+    return json.loads(Path(path).read_bytes())
+
+
+def save_records(path, records):
+    """Atomically replace the config with records, keeping it 0600."""
+    path = Path(path)
+    payload = json.dumps(records, indent=1).encode('utf-8')
+    if len(payload) > MAX_CONFIG_BYTES:
+        raise ValueError('SOCKS5 exit config exceeds 1 MiB')
+    descriptor, temporary = tempfile.mkstemp(dir=path.parent, prefix='.socks5-exits-')
+    try:
+        with os.fdopen(descriptor, 'wb') as output:
+            output.write(payload)
+            output.flush()
+            os.fsync(output.fileno())
+        os.chmod(temporary, 0o600)
+        load_exits(temporary)
+        os.replace(temporary, path)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)

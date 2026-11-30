@@ -30,12 +30,12 @@ from .fetcher import fetch
 from .probe import ClassificationError, ProbeError
 from .scanner import scan_ranked, scan_socks5
 from .selection import score
-from .socks5 import vpngate_slot_id
+from .socks5 import parse_proxy_url, read_records, save_records, vpngate_slot_id
 
 DEFAULT_PORT = 8091
 DEFAULT_TOKEN_FILE = '/etc/vpngate-bridge/gateway-api.token'
 DEFAULT_EXITS_PER_COUNTRY = 4
-MAX_BODY_BYTES = 64 * 1024
+MAX_BODY_BYTES = 256 * 1024  # a bulk SOCKS5 import of a few hundred links
 _COUNTRY = re.compile(r'[A-Z]{2}')
 _SOURCES = ('vpngate', 'socks5')
 
@@ -136,16 +136,24 @@ class GatewayManager:
     """Gateway intent and exit state on top of the live GatewayPool."""
 
     def __init__(self, pool, blacklist, *, fetcher=None, socks5_loader=None,
-                 subscription_provider=None, state_path=None):
+                 subscription_provider=None, state_path=None, socks5_path=None,
+                 socks5_countries=None):
         self.pool, self.blacklist = pool, blacklist
         self.fetcher = fetch if fetcher is None else fetcher
         self.socks5_loader = socks5_loader
+        self.socks5_path = None if socks5_path is None else Path(socks5_path)
+        self.socks5_countries = socks5_countries
+        self._socks5_file_lock = threading.Lock()
         self.subscription_provider = subscription_provider
-        # _lock serialises mutating operations (they probe and can take
-        # minutes); _state guards the bookkeeping dicts only briefly, so
-        # GET requests are answered while a scan or activation is running.
+        # exit id -> (host, port) of the host-local relay the panel's Xray can dial.
+        self.relay_provider = None
+        # _lock guards route changes (one activation probe at most), never a
+        # whole scan; VPNGate scans share the Docker probe gateways, so
+        # _vpngate_scan_lock runs them one at a time. _state guards the dicts.
         self._lock = threading.RLock()
+        self._vpngate_scan_lock = threading.Lock()
         self._state = threading.RLock()
+        self._creating = {}
         self._intents = {}
         self._measurements = {}
         self._disabled = {}
@@ -215,9 +223,10 @@ class GatewayManager:
 
     # -- serialisation -------------------------------------------------
 
-    def _exit_json(self, route, status, measurement=None):
+    def _exit_json(self, route, status, measurement=None, relay=None):
         if measurement is None:
             measurement = self._measurements.get(route.exit_id)
+        relay_host, relay_port = relay if relay is not None else (None, None)
         return {
             'exitId': route.exit_id,
             'kind': route.kind,
@@ -232,6 +241,8 @@ class GatewayManager:
             'latencyMs': _latency_ms(measurement),
             'speedBps': _speed_bps(measurement),
             'hosting': measurement.hosting if measurement is not None else None,
+            'relayHost': relay_host,
+            'relayPort': relay_port,
         }
 
     def _country_routes(self, country):
@@ -246,8 +257,9 @@ class GatewayManager:
 
     def _gateway_json(self, country):
         routes = self._country_routes(country)
-        exits = [self._exit_json(route, 'active')
-                 for _, route in sorted(routes.items())]
+        relays = self._relays()
+        exits = [self._exit_json(route, 'active', relay=relays.get(exit_id))
+                 for exit_id, route in sorted(routes.items())]
         for exit_id, record in sorted(self._disabled.items()):
             if record['country'] == country:
                 exits.append(self._exit_json(record['route'], 'disabled',
@@ -261,9 +273,18 @@ class GatewayManager:
         return {'country': country, 'sources': sources, 'targetCount': target,
                 'exits': exits}
 
+    def _relays(self):
+        if self.relay_provider is None:
+            return {}
+        try:
+            return self.relay_provider()
+        except Exception:
+            logging.warning('gateway relay addresses unavailable', exc_info=True)
+            return {}
+
     # -- candidate sources (existing probe + score, never relaxed) -----
 
-    def _scan_vpngate(self, country, blocked, exclude_ips):
+    def _scan_vpngate(self, country, blocked, exclude_ips, stop_event=None):
         try:
             grouped = self.fetcher()
         except Exception as exc:
@@ -271,11 +292,12 @@ class GatewayManager:
         candidates = grouped.get(country, [])
         if not candidates:
             return []
-        return scan_ranked({country: candidates}, self.pool.gateways,
-                           self.pool.api_key, blocked, exclude_exits=exclude_ips,
-                           blacklist=self.blacklist)
+        with self._vpngate_scan_lock:
+            return scan_ranked({country: candidates}, self.pool.gateways,
+                               self.pool.api_key, blocked, exclude_exits=exclude_ips,
+                               blacklist=self.blacklist, stop_event=stop_event)
 
-    def _scan_socks5(self, country, blocked, exclude_ips, exclude_ids=()):
+    def _scan_socks5(self, country, blocked, exclude_ips, exclude_ids=(), stop_event=None):
         if self.socks5_loader is None:
             return []
         try:
@@ -286,7 +308,8 @@ class GatewayManager:
         if not exits:
             return []
         return scan_socks5(exits, self.pool.api_key, blocked,
-                           exclude_exits=exclude_ips, blacklist=self.blacklist)
+                           exclude_exits=exclude_ips, blacklist=self.blacklist,
+                           stop_event=stop_event)
 
     def _try_activate(self, candidate, kind, blocked, *, exit_id=None):
         """Activate one scanned candidate; None when it does not qualify."""
@@ -307,22 +330,29 @@ class GatewayManager:
                 raise _ActivationFailed('limit') from exc
             return None
 
-    def _activate_standby(self, country, slot_exit_id, kind, region, blocked):
+    def _activate_standby(self, country, slot_exit_id, kind, region, blocked, still_wanted):
         """Activate the best same-country standby under a stable slot id.
 
         The replacement keeps the dead exit's id and ports (the
         PortRegistry pair belongs to the slot), preferring a standby from
-        the same region. Returns the new route, or None when no standby
-        qualifies.
+        the same region. The scan runs without _lock; each activation takes
+        it and first re-checks still_wanted(), so a slot deleted meanwhile is
+        never resurrected. Returns the new route, or None when none qualifies.
         """
-        active = self.pool.routes()
-        exclude_ips = [route.exit_ip for route in active.values()]
-        exclude_ids = set(active) | set(self._disabled)
+        with self._state:
+            active = self.pool.routes()
+            exclude_ips = [route.exit_ip for route in active.values()]
+            exclude_ids = set(active) | set(self._disabled)
         if kind == 'socks5':
             ranked = self._scan_socks5(country, blocked, exclude_ips, exclude_ids)
             ranked.sort(key=lambda item: (item[0].region != region,
                                           -(score(item[1]) or 0)))
-            for candidate, measurement in ranked:
+        else:
+            ranked = self._scan_vpngate(country, blocked, exclude_ips)
+        for candidate, measurement in ranked:
+            with self._lock:
+                if not still_wanted():
+                    return None
                 try:
                     route = self._try_activate(candidate, kind, blocked,
                                                exit_id=slot_exit_id)
@@ -331,16 +361,6 @@ class GatewayManager:
                 if route is not None:
                     self._remember(slot_exit_id, measurement)
                     return route
-            return None
-        ranked = self._scan_vpngate(country, blocked, exclude_ips)
-        for candidate, measurement in ranked:
-            try:
-                route = self._try_activate(candidate, kind, blocked, exit_id=slot_exit_id)
-            except _ActivationFailed:
-                return None
-            if route is not None:
-                self._remember(slot_exit_id, measurement)
-                return route
         return None
 
     def _remember(self, exit_id, measurement):
@@ -426,7 +446,7 @@ class GatewayManager:
     def has_gateway(self, country):
         """Fast pre-check for POST /gateways: does the country already exist?"""
         with self._state:
-            if country in self._intents:
+            if country in self._intents or country in self._creating:
                 return True
             if any(record['country'] == country for record in self._disabled.values()):
                 return True
@@ -459,55 +479,80 @@ class GatewayManager:
         country = _normalize_country(country)
         sources = _normalize_sources(sources)
         count = _normalize_count(count, self.pool.max_exits_per_country)
+        cancel = threading.Event()
+        with self._state:
+            if self._country_routes(country) or country in self._intents \
+                    or country in self._creating:
+                raise ApiError(409, 'gateway_exists', {'country': country})
+            self._creating[country] = cancel
+        try:
+            return self._build_gateway(country, sources, count, cancel)
+        finally:
+            with self._state:
+                if self._creating.get(country) is cancel:
+                    del self._creating[country]
+
+    def _build_gateway(self, country, sources, count, cancel):
+        blocked = self.blacklist.active(time.time())
+        active_ips = [route.exit_ip for route in self.pool.routes().values()]
+        ranked = []
+        if 'vpngate' in sources:
+            ranked.extend((score(measurement) or 0, 'vpngate', candidate, measurement)
+                          for candidate, measurement
+                          in self._scan_vpngate(country, blocked, active_ips, cancel))
+        if 'socks5' in sources:
+            ranked.extend((score(measurement) or 0, 'socks5', exit, measurement)
+                          for exit, measurement
+                          in self._scan_socks5(country, blocked, active_ips,
+                                               stop_event=cancel))
+        ranked.sort(key=lambda item: -item[0])
+        activated, limit_hit = [], False
         # Batch the pool notifications: activating several exits is one
         # logical change, so the serve loop rebuilds the bridge once.
-        with self.pool.batch_changes(), self._lock:
-            if self._country_routes(country) or country in self._intents:
-                raise ApiError(409, 'gateway_exists', {'country': country})
-            blocked = self.blacklist.active(time.time())
-            active_ips = [route.exit_ip for route in self.pool.routes().values()]
-            ranked = []
-            if 'vpngate' in sources:
-                ranked.extend((score(measurement) or 0, 'vpngate', candidate, measurement)
-                              for candidate, measurement
-                              in self._scan_vpngate(country, blocked, active_ips))
-            if 'socks5' in sources:
-                ranked.extend((score(measurement) or 0, 'socks5', exit, measurement)
-                              for exit, measurement
-                              in self._scan_socks5(country, blocked, active_ips))
-            ranked.sort(key=lambda item: -item[0])
-            activated, limit_hit = [], False
+        with self.pool.batch_changes():
             for _, kind, candidate, measurement in ranked:
                 if len(activated) >= count:
                     break
-                # Each VPNGate relay takes the country's next free slot id, so
-                # an activation never replaces a gateway that already qualified.
-                slot = next(self._free_vpngate_slots(country)) if kind == 'vpngate' else None
-                try:
-                    route = self._try_activate(candidate, kind, blocked, exit_id=slot)
-                except _ActivationFailed:
-                    limit_hit = True
-                    break
-                if route is not None:
-                    self._remember(route.exit_id, measurement)
-                    activated.append(route)
+                with self._lock:
+                    if cancel.is_set():
+                        break
+                    # Each VPNGate relay takes the country's next free slot id, so
+                    # an activation never replaces a gateway that already qualified.
+                    slot = next(self._free_vpngate_slots(country)) if kind == 'vpngate' else None
+                    try:
+                        route = self._try_activate(candidate, kind, blocked, exit_id=slot)
+                    except _ActivationFailed:
+                        limit_hit = True
+                        break
+                    if route is not None:
+                        self._remember(route.exit_id, measurement)
+                        activated.append(route)
+        with self._lock, self._state:
+            # DELETE sets cancel before taking _lock and removes what was built.
+            if cancel.is_set():
+                raise ApiError(409, 'cancelled', {'country': country})
             if not activated:
                 if limit_hit:
                     raise ApiError(409, 'exit_limit_reached', {'country': country})
                 raise ApiError(409, 'no_qualified_exit', {'country': country})
-            with self._state:
-                self._intents[country] = {'sources': sorted(sources),
-                                          'target_count': count}
-                self._save_intents()
-                return self._gateway_json(country)
+            self._intents[country] = {'sources': sorted(sources),
+                                      'target_count': count}
+            self._save_intents()
+            return self._gateway_json(country)
 
     def delete_gateway(self, country):
         country = _normalize_country(country)
+        with self._state:
+            # Popped, not just set: a re-create may start while the old scan winds down.
+            creating = self._creating.pop(country, None)
+            if creating is not None:
+                creating.set()
         with self.pool.batch_changes(), self._lock:
             routes = self._country_routes(country)
             disabled = [exit_id for exit_id, record in self._disabled.items()
                         if record['country'] == country]
-            if not routes and not disabled and country not in self._intents:
+            if not routes and not disabled and country not in self._intents \
+                    and creating is None:
                 raise ApiError(404, 'gateway_not_found', {'country': country})
             removed = []
             for exit_id in sorted(routes):
@@ -525,14 +570,19 @@ class GatewayManager:
 
     def swap_exit(self, country, exit_id):
         country = _normalize_country(country)
-        with self.pool.batch_changes(), self._lock:
-            route = self.pool.routes().get(exit_id)
-            if route is None or route.country != country:
-                raise ApiError(404, 'exit_not_found',
-                               {'country': country, 'exitId': exit_id})
+        route = self.pool.routes().get(exit_id)
+        if route is None or route.country != country:
+            raise ApiError(404, 'exit_not_found',
+                           {'country': country, 'exitId': exit_id})
+
+        def still_wanted():
+            current = self.pool.routes().get(exit_id)
+            return current is not None and current.country == country
+
+        with self.pool.batch_changes():
             blocked = self.blacklist.active(time.time())
             replacement = self._activate_standby(country, exit_id, route.kind,
-                                                 route.region, blocked)
+                                                 route.region, blocked, still_wanted)
             if replacement is None:
                 raise ApiError(409, 'no_standby',
                                {'country': country, 'exitId': exit_id})
@@ -542,41 +592,10 @@ class GatewayManager:
         country = _normalize_country(country)
         if type(enable) is not bool:
             raise ApiError(400, 'invalid_enable')
+        if enable:
+            return self._enable_exit(country, exit_id)
         with self.pool.batch_changes(), self._lock:
             routes = self.pool.routes()
-            if enable:
-                route = routes.get(exit_id)
-                if route is not None and route.country == country:
-                    return self._exit_json(route, 'active')
-                record = self._disabled.get(exit_id)
-                if record is None or record['country'] != country:
-                    raise ApiError(404, 'exit_not_found',
-                                   {'country': country, 'exitId': exit_id})
-                blocked = self.blacklist.active(time.time())
-                route = None
-                if record['kind'] == 'socks5' and self.socks5_loader is not None:
-                    try:
-                        same = [exit for exit in self.socks5_loader()
-                                if exit.exit_id == exit_id]
-                    except Exception as exc:
-                        raise ApiError(503, 'exit_source_unavailable') from exc
-                    if same:
-                        try:
-                            route = self._try_activate(same[0], 'socks5', blocked)
-                        except _ActivationFailed as exc:
-                            raise ApiError(409, 'exit_limit_reached',
-                                           {'country': country}) from exc
-                        if route is not None:
-                            self._remember(exit_id, record.get('measurement'))
-                if route is None:
-                    route = self._activate_standby(country, exit_id, record['kind'],
-                                                   record['route'].region, blocked)
-                if route is None:
-                    raise ApiError(409, 'no_qualified_exit',
-                                   {'country': country, 'exitId': exit_id})
-                with self._state:
-                    del self._disabled[exit_id]
-                return self._exit_json(route, 'active')
             route = routes.get(exit_id)
             if route is None or route.country != country:
                 record = self._disabled.get(exit_id)
@@ -591,6 +610,139 @@ class GatewayManager:
                                            'measurement': self._measurements.get(exit_id),
                                            'country': country, 'kind': route.kind}
             return self._exit_json(route, 'disabled')
+
+    def _enable_exit(self, country, exit_id):
+        with self.pool.batch_changes():
+            with self._lock:
+                route = self.pool.routes().get(exit_id)
+                if route is not None and route.country == country:
+                    return self._exit_json(route, 'active')
+                record = self._disabled.get(exit_id)
+                if record is None or record['country'] != country:
+                    raise ApiError(404, 'exit_not_found',
+                                   {'country': country, 'exitId': exit_id})
+                blocked = self.blacklist.active(time.time())
+                if record['kind'] == 'socks5' and self.socks5_loader is not None:
+                    try:
+                        same = [exit for exit in self.socks5_loader()
+                                if exit.exit_id == exit_id]
+                    except Exception as exc:
+                        raise ApiError(503, 'exit_source_unavailable') from exc
+                    if same:
+                        try:
+                            route = self._try_activate(same[0], 'socks5', blocked)
+                        except _ActivationFailed as exc:
+                            raise ApiError(409, 'exit_limit_reached',
+                                           {'country': country}) from exc
+                        if route is not None:
+                            self._remember(exit_id, record.get('measurement'))
+                            with self._state:
+                                del self._disabled[exit_id]
+                            return self._exit_json(route, 'active')
+
+            def still_wanted():
+                with self._state:
+                    return self._disabled.get(exit_id) is record
+
+            route = self._activate_standby(country, exit_id, record['kind'],
+                                           record['route'].region, blocked, still_wanted)
+            if route is None:
+                raise ApiError(409, 'no_qualified_exit',
+                               {'country': country, 'exitId': exit_id})
+            with self._state:
+                if self._disabled.get(exit_id) is record:
+                    del self._disabled[exit_id]
+            return self._exit_json(route, 'active')
+
+    # -- SOCKS5 exit pool (the file the healer and scans re-read) --------
+
+    def _socks5_records(self):
+        if self.socks5_path is None:
+            raise ApiError(503, 'socks5_unconfigured')
+        try:
+            return read_records(self.socks5_path)
+        except (OSError, ValueError) as exc:
+            raise ApiError(503, 'exit_source_unavailable') from exc
+
+    def _endpoints_in_use(self):
+        return {(route.socks_host, route.socks_port, route.socks_user)
+                for route in self.pool.routes().values() if route.kind == 'socks5'}
+
+    def list_socks5_exits(self):
+        with self._socks5_file_lock:
+            records = self._socks5_records()
+        in_use = self._endpoints_in_use()
+        exits = []
+        for record in records:
+            host, port, username, _ = parse_proxy_url(record['proxy_url'])
+            exits.append({'id': record['id'], 'country': record['country'],
+                          'region': record.get('region', ''), 'city': record.get('city', ''),
+                          'host': host, 'port': port,
+                          'hintExitIp': record.get('hint_exit_ip', ''),
+                          'inUse': (host, port, username) in in_use})
+        return {'exits': exits}
+
+    def _new_socks5_record(self, item, taken_ids, endpoints):
+        if not isinstance(item, dict):
+            raise ValueError('invalid_exit')
+        url = item.get('proxyUrl')
+        if isinstance(url, str) and url.strip().lower().startswith('socks5://'):
+            url = 'socks5h://' + url.strip()[len('socks5://'):]
+        try:
+            host, port, username, _ = parse_proxy_url(url.strip() if isinstance(url, str) else url)
+        except ValueError:
+            raise ValueError('invalid_proxy_url')
+        country = item.get('country')
+        country = country.strip().upper() if isinstance(country, str) else ''
+        if not _COUNTRY.fullmatch(country):
+            raise ValueError('invalid_country')
+        if self.socks5_countries is not None and country not in self.socks5_countries:
+            raise ValueError('country_not_enabled')
+        region = str(item.get('region') or '').strip().upper()
+        if region and not re.fullmatch(r'[A-Z0-9]{1,8}', region):
+            raise ValueError('invalid_region')
+        city = re.sub(r'[^a-z0-9]+', '-', str(item.get('city') or '').lower()).strip('-')
+        if (host, port, username) in endpoints:
+            raise ValueError('duplicate_endpoint')
+        stem = '-'.join(part for part in (country.lower(), region.lower(), city) if part)
+        number = 1
+        while f'{stem}-{number:02d}' in taken_ids:
+            number += 1
+        endpoints.add((host, port, username))
+        return {'id': f'{stem}-{number:02d}', 'country': country, 'region': region,
+                'city': city, 'proxy_url': url.strip()}
+
+    def add_socks5_exits(self, items):
+        if not isinstance(items, list) or not items or len(items) > 500:
+            raise ApiError(400, 'invalid_exits')
+        with self._socks5_file_lock:
+            records = self._socks5_records()
+            taken = {record['id'] for record in records}
+            endpoints = {parse_proxy_url(record['proxy_url'])[:3] for record in records}
+            added, rejected = [], []
+            for index, item in enumerate(items):
+                try:
+                    record = self._new_socks5_record(item, taken, endpoints)
+                except ValueError as exc:
+                    rejected.append({'index': index, 'error': str(exc)})
+                    continue
+                taken.add(record['id'])
+                records.append(record)
+                added.append(record['id'])
+            if added:
+                save_records(self.socks5_path, records)
+        return {'added': added, 'rejected': rejected}
+
+    def delete_socks5_exit(self, exit_id):
+        with self._socks5_file_lock:
+            records = self._socks5_records()
+            match = [record for record in records if record['id'] == exit_id]
+            if not match:
+                raise ApiError(404, 'exit_not_found', {'exitId': exit_id})
+            if parse_proxy_url(match[0]['proxy_url'])[:3] in self._endpoints_in_use():
+                raise ApiError(409, 'exit_in_use', {'exitId': exit_id})
+            save_records(self.socks5_path, [r for r in records if r['id'] != exit_id])
+        return {'removed': exit_id}
 
     def subscription_content(self):
         if self.subscription_provider is None:
@@ -716,6 +868,13 @@ def gateway_api_server(port, token, manager):
             match = re.fullmatch(r'/jobs/([0-9a-f]{32})', self.path)
             if match is not None and self.command == 'GET':
                 return 200, manager.get_job(match.group(1))
+            if self.path == '/socks5-exits' and self.command == 'GET':
+                return 200, manager.list_socks5_exits()
+            if self.path == '/socks5-exits' and self.command == 'POST':
+                return 200, manager.add_socks5_exits(self._read_json().get('exits'))
+            match = re.fullmatch(r'/socks5-exits/([^/]+)', self.path)
+            if match is not None and self.command == 'DELETE':
+                return 200, manager.delete_socks5_exit(unquote(match.group(1)))
             if self.path == '/subscription' and self.command == 'GET':
                 return 200, manager.subscription_content()
             return 404, {'error': 'not_found'}
