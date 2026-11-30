@@ -30,12 +30,25 @@ def _docker(*args, timeout=20):
         raise GatewayError('Docker command failed: ' + args[0]) from exc
 
 
+def _missing_container(cause):
+    """True when a failed docker call means the container is simply gone.
+
+    Docker's error text is not case-stable across versions: Docker 29
+    prints "error: no such object: ..." (lowercase), older releases print
+    "Error: No such object: ...". Match case-insensitively so a removed
+    container is never mistaken for a Docker failure.
+    """
+    if not isinstance(cause, subprocess.CalledProcessError) or cause.stderr is None:
+        return False
+    text = cause.stderr.lower()
+    return 'no such object' in text or 'no such container' in text
+
+
 def _remove_owned(name, label='org.vpngate-bridge.probe'):
     try:
         owner = _docker('inspect', '--format', '{{index .Config.Labels "' + label + '"}}', name)
     except GatewayError as exc:
-        cause = exc.__cause__
-        if isinstance(cause, subprocess.CalledProcessError) and ('No such object' in cause.stderr or 'No such container' in cause.stderr):
+        if _missing_container(exc.__cause__):
             return
         raise
     if owner != name:
@@ -48,8 +61,7 @@ def _label(name, label):
     try:
         return _docker('inspect', '--format', '{{index .Config.Labels "' + label + '"}}', name)
     except GatewayError as exc:
-        cause = exc.__cause__
-        if isinstance(cause, subprocess.CalledProcessError) and ('No such object' in cause.stderr or 'No such container' in cause.stderr):
+        if _missing_container(exc.__cause__):
             return None
         raise
 

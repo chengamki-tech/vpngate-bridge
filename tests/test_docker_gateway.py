@@ -97,3 +97,29 @@ class DockerGatewayTests(unittest.TestCase):
                 self.assertEqual(gateway.cleanup_orphans(), 0)
         self.assertTrue(any('legacy' in record for record in logs.output))
         self.assertEqual([call for call in calls if call[0] == 'rm'], [])
+
+    def test_missing_container_ignored_for_either_error_case(self):
+        # Docker 29 prints "error: no such object: ..." (lowercase); older
+        # releases print "Error: No such object: ...". Both must be treated
+        # as "container is gone", not as a Docker failure.
+        import subprocess
+        from vpngate_bridge.docker_gateway import GatewayError, _label, _remove_owned
+        for stderr in ('error: no such object: vgb-bridge-abc\n',
+                       'Error: No such object: vgb-bridge-abc\n',
+                       'Error: No such container: vgb-bridge-abc\n'):
+            def run(cmd, **kwargs):
+                raise subprocess.CalledProcessError(1, cmd, stderr=stderr)
+            with patch('vpngate_bridge.docker_gateway.subprocess.run', side_effect=run):
+                _remove_owned('vgb-bridge-abc')
+                self.assertIsNone(_label('vgb-bridge-abc', 'org.vpngate-bridge.instance'))
+
+    def test_other_docker_inspect_errors_still_raise(self):
+        import subprocess
+        from vpngate_bridge.docker_gateway import GatewayError, _label, _remove_owned
+        def run(cmd, **kwargs):
+            raise subprocess.CalledProcessError(1, cmd, stderr='Error: cannot connect to the Docker daemon\n')
+        with patch('vpngate_bridge.docker_gateway.subprocess.run', side_effect=run):
+            with self.assertRaises(GatewayError):
+                _remove_owned('vgb-bridge-abc')
+            with self.assertRaises(GatewayError):
+                _label('vgb-bridge-abc', 'org.vpngate-bridge.instance')
