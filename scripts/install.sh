@@ -67,6 +67,28 @@ iptables_allow() {
     "$tool" -I INPUT -p "$proto" --dport "$dport" -j ACCEPT
   fi
 }
+# Hosts with a filtering INPUT chain but no ufw/firewalld; tested in CI on
+# EL and Debian userlands (gateway/install_firewall_check.sh).
+iptables_open_ports() {
+  local tool port
+  for tool in iptables ip6tables; do
+    if iptables_is_filtering "$tool"; then
+      for port in 80 443 20000:60000; do
+        iptables_allow "$tool" tcp "$port"
+      done
+      iptables_allow "$tool" udp 20000:60000
+    fi
+  done
+  if command -v netfilter-persistent >/dev/null; then
+    netfilter-persistent save >/dev/null 2>&1 || true
+  elif [ -f /etc/iptables/rules.v4 ] || [ -f /etc/iptables/rules.v6 ]; then
+    command -v iptables-save >/dev/null && [ -f /etc/iptables/rules.v4 ] && iptables-save > /etc/iptables/rules.v4 2>/dev/null || true
+    command -v ip6tables-save >/dev/null && [ -f /etc/iptables/rules.v6 ] && ip6tables-save > /etc/iptables/rules.v6 2>/dev/null || true
+  elif [ -f /etc/sysconfig/iptables ] || [ -f /etc/sysconfig/ip6tables ]; then
+    command -v iptables-save >/dev/null && [ -f /etc/sysconfig/iptables ] && iptables-save > /etc/sysconfig/iptables 2>/dev/null || true
+    command -v ip6tables-save >/dev/null && [ -f /etc/sysconfig/ip6tables ] && ip6tables-save > /etc/sysconfig/ip6tables 2>/dev/null || true
+  fi
+}
 
 find_python() {
   local candidate
@@ -483,23 +505,7 @@ if [ "$FIREWALL" -eq 1 ]; then
     firewall-cmd --reload >/dev/null
   elif iptables_is_filtering iptables || iptables_is_filtering ip6tables; then
     step "Opening firewall ports"
-    for tool in iptables ip6tables; do
-      if iptables_is_filtering "$tool"; then
-        for port in 80 443 20000:60000; do
-          iptables_allow "$tool" tcp "$port"
-        done
-        iptables_allow "$tool" udp 20000:60000
-      fi
-    done
-    if command -v netfilter-persistent >/dev/null; then
-      netfilter-persistent save >/dev/null 2>&1 || true
-    elif [ -f /etc/iptables/rules.v4 ] || [ -f /etc/iptables/rules.v6 ]; then
-      command -v iptables-save >/dev/null && [ -f /etc/iptables/rules.v4 ] && iptables-save > /etc/iptables/rules.v4 2>/dev/null || true
-      command -v ip6tables-save >/dev/null && [ -f /etc/iptables/rules.v6 ] && ip6tables-save > /etc/iptables/rules.v6 2>/dev/null || true
-    elif [ -f /etc/sysconfig/iptables ] || [ -f /etc/sysconfig/ip6tables ]; then
-      command -v iptables-save >/dev/null && [ -f /etc/sysconfig/iptables ] && iptables-save > /etc/sysconfig/iptables 2>/dev/null || true
-      command -v ip6tables-save >/dev/null && [ -f /etc/sysconfig/ip6tables ] && ip6tables-save > /etc/sysconfig/ip6tables 2>/dev/null || true
-    fi
+    iptables_open_ports
   fi
 fi
 

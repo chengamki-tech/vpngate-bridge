@@ -1,0 +1,4 @@
+[console_scripts]
+vpngate-bridge = vpngate_bridge.cli:main
+vpngate-bridge-doctor = vpngate_bridge.doctor:main
+vpngate-bridge-service = vpngate_bridge.service:main
