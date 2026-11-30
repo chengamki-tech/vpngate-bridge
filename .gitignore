@@ -3,3 +3,7 @@ __pycache__/
 .env
 state/
 socks5-exits.json
+vpngate_bridge.egg-info/
+*.egg-info/
+build/
+dist/
