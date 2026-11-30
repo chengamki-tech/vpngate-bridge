@@ -228,6 +228,13 @@ def main():
                                     raise RuntimeError('service failed to synchronize client traffic')
                                 time.sleep(.5)
                             print('actual service: real client usage synchronized to 3x-ui', flush=True)
+                            if round_index == 1:
+                                before_reset = managed_client('service-ci').panel_bytes
+                                panel._request('panel/api/clients/resetTraffic/service-ci', {})
+                                time.sleep(12)  # two coordinator ticks: an undone reset would be restored by now
+                                if managed_client('service-ci').panel_bytes >= before_reset:
+                                    raise RuntimeError('bridge undid the usage reset made in 3x-ui')
+                                print('actual service: operator traffic reset in 3x-ui kept by the bridge', flush=True)
                             if round_index == 0:
                                 added_email = 'service-ci-added'
                                 panel._request('panel/api/clients/add', {'client': {
@@ -288,7 +295,12 @@ def main():
                             raise RuntimeError('normal service shutdown did not produce a verified final snapshot')
                         totals = CounterLedger(args.state_dir / 'meter.sqlite3').closed_totals(epoch)
                         usage = sum(totals['service-ci'])
-                        if usage <= previous_usage or managed_client('service-ci').panel_bytes != usage:
+                        with sqlite3.connect(args.state_dir / 'meter.sqlite3') as database:
+                            reset_base = database.execute('SELECT COALESCE(SUM(base_up + base_down), 0) FROM meter_panel '
+                                                          "WHERE name = 'service-ci'").fetchone()[0]
+                        if (reset_base > 0) != (round_index == 1):
+                            raise RuntimeError('panel reset was not rebased exactly when the operator reset it')
+                        if usage <= previous_usage or managed_client('service-ci').panel_bytes != usage - reset_base:
                             raise RuntimeError('final service counters were reset or not synchronized')
                         previous_usage, previous_links, previous_paths = usage, links, ready['subscriptions']
                         print(f'actual service round {round_index + 1}: final counters preserved and synchronized', flush=True)
