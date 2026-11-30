@@ -6,6 +6,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from vpngate_bridge.meter import CounterLedger, MeterError
+from vpngate_bridge.panel import PanelError
 from vpngate_bridge.runtime import recover_bridges
 
 
@@ -92,3 +93,76 @@ class RecoveryTests(unittest.TestCase):
         self.assertTrue(self.manifest.exists())
         with self.assertRaises(MeterError):
             self.ledger.begin(str(uuid.uuid4()), ['alice'])
+
+    def test_missing_final_snapshot_reconciles_at_last_sample_and_starts_fresh(self):
+        (self.run_dir / 'final' / 'counters.json').unlink()
+        with patch('vpngate_bridge.runtime._docker', return_value=''), \
+                patch('vpngate_bridge.runtime._remove_owned') as remove, \
+                patch('vpngate_bridge.runtime.sync_final_usage') as sync, \
+                self.assertLogs(level='WARNING') as logs:
+            recover_bridges(self.panel, self.ledger, self.root, self.proto)
+        self.assertTrue(any('missing or invalid' in line for line in logs.output))
+        self.assertEqual(self.ledger.closed_totals(RUN), {'alice': (10, 20)})
+        sync.assert_called_once_with(self.panel, self.ledger, SOURCE, RUN,
+                                     {'alice': ('bf000d23-0752-40b4-affe-68f7707a9661', 'sub')})
+        remove.assert_called_once_with(CONTAINER, 'org.vpngate-bridge.bridge')
+        self.assertFalse(self.run_dir.exists())
+        self.assertFalse(self.manifest.exists())
+        self.ledger.begin(str(uuid.uuid4()), ['alice'])
+
+    def test_corrupt_final_snapshot_reconciles_at_last_sample_and_starts_fresh(self):
+        (self.run_dir / 'final' / 'counters.json').write_text('{not-json')
+        with patch('vpngate_bridge.runtime._docker', return_value=''), \
+                patch('vpngate_bridge.runtime._remove_owned') as remove, \
+                patch('vpngate_bridge.runtime.sync_final_usage') as sync, \
+                self.assertLogs(level='WARNING') as logs:
+            recover_bridges(self.panel, self.ledger, self.root, self.proto)
+        self.assertTrue(any('missing or invalid' in line for line in logs.output))
+        self.assertEqual(self.ledger.closed_totals(RUN), {'alice': (10, 20)})
+        sync.assert_called_once()
+        remove.assert_called_once_with(CONTAINER, 'org.vpngate-bridge.bridge')
+        self.assertFalse(self.run_dir.exists())
+        self.assertFalse(self.manifest.exists())
+        self.ledger.begin(str(uuid.uuid4()), ['alice'])
+
+    def test_missing_final_snapshot_cleans_up_even_when_panel_sync_fails(self):
+        (self.run_dir / 'final' / 'counters.json').unlink()
+        with patch('vpngate_bridge.runtime._docker', return_value=''), \
+                patch('vpngate_bridge.runtime._remove_owned') as remove, \
+                patch('vpngate_bridge.runtime.sync_final_usage', side_effect=PanelError('client removed')), \
+                self.assertLogs(level='WARNING') as logs:
+            recover_bridges(self.panel, self.ledger, self.root, self.proto)
+        self.assertTrue(any('final sync skipped' in line for line in logs.output))
+        self.assertEqual(self.ledger.closed_totals(RUN), {'alice': (10, 20)})
+        remove.assert_called_once_with(CONTAINER, 'org.vpngate-bridge.bridge')
+        self.assertFalse(self.run_dir.exists())
+        self.assertFalse(self.manifest.exists())
+        self.ledger.begin(str(uuid.uuid4()), ['alice'])
+
+    def test_missing_final_snapshot_already_reconciled_epoch_syncs_and_cleans_up(self):
+        self.ledger.reconcile(RUN, 'already reconciled', now=200)
+        (self.run_dir / 'final' / 'counters.json').unlink()
+        with patch('vpngate_bridge.runtime._docker', return_value=''), \
+                patch('vpngate_bridge.runtime._remove_owned') as remove, \
+                patch('vpngate_bridge.runtime.sync_final_usage') as sync:
+            recover_bridges(self.panel, self.ledger, self.root, self.proto)
+        sync.assert_called_once_with(self.panel, self.ledger, SOURCE, RUN,
+                                     {'alice': ('bf000d23-0752-40b4-affe-68f7707a9661', 'sub')})
+        remove.assert_called_once_with(CONTAINER, 'org.vpngate-bridge.bridge')
+        self.assertFalse(self.run_dir.exists())
+        self.assertFalse(self.manifest.exists())
+        self.ledger.begin(str(uuid.uuid4()), ['alice'])
+
+    def test_missing_final_snapshot_without_pending_epoch_cleans_stale_manifest(self):
+        fresh_ledger = CounterLedger(self.root / 'fresh-meter.sqlite')
+        (self.run_dir / 'final' / 'counters.json').unlink()
+        with patch('vpngate_bridge.runtime._docker', return_value=''), \
+                patch('vpngate_bridge.runtime._remove_owned') as remove, \
+                patch('vpngate_bridge.runtime.sync_final_usage') as sync, \
+                self.assertLogs(level='WARNING'):
+            recover_bridges(self.panel, fresh_ledger, self.root, self.proto)
+        sync.assert_not_called()
+        remove.assert_called_once_with(CONTAINER, 'org.vpngate-bridge.bridge')
+        self.assertFalse(self.run_dir.exists())
+        self.assertFalse(self.manifest.exists())
+        fresh_ledger.begin(str(uuid.uuid4()), ['alice'])

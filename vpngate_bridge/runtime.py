@@ -21,6 +21,7 @@ from .docker_gateway import _docker, _remove_owned
 from .final_stats import read_final
 from .lease import renew
 from .meter import MeterError
+from .panel import PanelError
 from .process import docker_epoch
 from .subscription_http import client_token
 from .sync import sync_bridge_usage, sync_final_usage
@@ -139,10 +140,30 @@ def recover_bridges(panel, ledger, state_dir, proto_path):
                     stopped = docker_epoch(container, stopped=True)
             if stopped != value['incarnation']:
                 raise MeterError('bridge recovery incarnation changed')
-        counters = read_final(run_dir / 'final' / 'counters.json', run_id, value['identities'])
         try:
             ledger.closed_totals(run_id)
         except MeterError:
+            try:
+                counters = read_final(run_dir / 'final' / 'counters.json', run_id, value['identities'])
+            except MeterError as exc:
+                logging.warning(
+                    'bridge recovery %s: %s; reconciling at last sample and starting fresh',
+                    run_id, exc,
+                )
+                pending = ledger.pending()
+                if pending is not None and pending['epoch'] == run_id:
+                    ledger.reconcile(
+                        run_id,
+                        'missing or invalid final snapshot during bridge recovery',
+                        now=int(time.time()),
+                    )
+                    try:
+                        sync_final_usage(panel, ledger, value['source_guid'], run_id, value['identities'])
+                    except (PanelError, MeterError) as sync_exc:
+                        logging.warning('bridge recovery %s: final sync skipped: %s', run_id, sync_exc)
+                _remove_owned(name, 'org.vpngate-bridge.bridge')
+                _cleanup_run(run_dir, manifest_path)
+                continue
             ledger.close(run_id, counters, quiesced=True)
         sync_final_usage(panel, ledger, value['source_guid'], run_id, value['identities'])
         _remove_owned(name, 'org.vpngate-bridge.bridge')

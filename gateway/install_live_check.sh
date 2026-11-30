@@ -75,16 +75,11 @@ case "$1" in
     docker kill "$container" >/dev/null
     wait_stopped
     ls "$STATE"/recovery-*.json >/dev/null
-    # The service must refuse to start rather than assume zero traffic.
-    systemctl start vpngate-bridge || true
-    wait_stopped
-    [ -n "$(ls "$STATE"/recovery-*.json 2>/dev/null)" ]
-    set +e; vgb reconcile; code=$?; set -e
-    [ "$code" -eq 2 ]
-    vgb reconcile --accept-last-sample --reason "CI hard-crash acceptance"
-    vgb reconcile --audit | grep -q 'CI hard-crash acceptance'
+    # The service recovers gracefully: a missing final snapshot is reconciled
+    # from the last sample, the run is cleaned up, and a fresh run starts.
     systemctl start vpngate-bridge
     wait_ready
+    vgb reconcile | grep -q 'nothing to reconcile'
     ;;
   *) echo "usage: $0 ready|renew|controller-crash|hard-crash" >&2; exit 2 ;;
 esac
