@@ -27,7 +27,13 @@ build_singbox() {
   command -v go >/dev/null || die "go is required to cross-build sing-box"
   mkdir -p "$CACHE"
   local arch; arch="$(R uname -m)"
-  case "$arch" in aarch64) arch=arm64 ;; x86_64) arch=amd64 ;; *) die "unsupported host arch $arch" ;; esac
+  case "$arch" in
+    aarch64|arm64) arch=arm64 ;;
+    x86_64|amd64) arch=amd64 ;;
+    armv7l|armv6l) arch=arm ;;
+    ppc64le|s390x|riscv64) ;;
+    *) die "unsupported host arch $arch" ;;
+  esac
   [ -d "$CACHE/src" ] || git clone -q --depth 1 --branch v1.14.4 https://github.com/SagerNet/sing-box.git "$CACHE/src"
   [ "$(git -C "$CACHE/src" rev-parse HEAD)" = c005f35300ce76427dc285481ec5695f5b179cd2 ] || die "unexpected sing-box revision"
   git -C "$CACHE/src" checkout -q -- . && git -C "$CACHE/src" clean -fdq

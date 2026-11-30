@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+### Improved
+- **Cross-distro & cross-architecture Linux portability** (`scripts/install.sh`, `scripts/vgb`, `scripts/soak.sh`, `deploy/vpngate-bridge.service`): added support for `apt`, `dnf`/`yum` (EL8/9/10 & Fedora), `pacman`, `zypper`, and `apk`, auto-detection of Python 3.9+, systemd & OpenRC init support, dynamic nginx include directory discovery, explicit `PATH` in the systemd unit, and broader architecture mapping (`x86_64`, `aarch64`/`arm64`, `armv7l`, `ppc64le`, `s390x`, `riscv64`).
+
 ## v1.0.1 (2026-11-30)
 
 ### Added

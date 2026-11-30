@@ -1,17 +1,17 @@
 #!/usr/bin/env bash
-# One-shot installer for a fresh Debian/Ubuntu or Oracle Linux 9 / RHEL 9
-# host (run as root).
+# One-shot installer for Linux hosts (Debian/Ubuntu, RHEL/Oracle/Rocky/Alma/Fedora,
+# Arch, openSUSE, Alpine; x86_64/arm64/other Docker-supported architectures; run as root).
 #
 #   sudo bash scripts/install.sh --domain bridge.example.com --email you@example.com
 #
 # Installs Docker and tools, builds the gateway and sing-box images, starts
 # a loopback-only 3x-ui panel (unless --panel-url is given), obtains a
 # Let's Encrypt certificate, configures nginx for HTTPS subscriptions,
-# creates the first client and starts the systemd service. Re-running it is
+# creates the first client and starts the service. Re-running it is
 # safe: existing credentials, state and certificates are kept.
-#
-# Experimental software: read README.md before exposing it to anyone.
 set -euo pipefail
+
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"
 
 PANEL_IMAGE="ghcr.io/mhsanaei/3x-ui:v3.11.0"
 GRPCURL_VERSION="v1.9.4"
@@ -22,7 +22,7 @@ NETWORK="vgb-private"
 PANEL_PORT=2053
 
 DOMAIN="" EMAIL="" CERT="" KEY="" SELF_SIGNED=0 ACME_SERVER=""
-PKG=""
+PKG="" INIT="" PYTHON_BIN=""
 COUNTRIES="" MAX_COUNTRIES="" FIRST_USER="user1" FIREWALL=1
 PANEL_URL_ARG="" PANEL_USER_ARG="" PANEL_PASS_ARG=""
 
@@ -68,6 +68,82 @@ iptables_allow() {
   fi
 }
 
+find_python() {
+  local candidate
+  for candidate in python3 python3.13 python3.12 python3.11 python3.10 python3.9; do
+    if command -v "$candidate" >/dev/null 2>&1 && "$candidate" -c 'import sys; sys.exit(sys.version_info < (3, 9))' 2>/dev/null; then
+      command -v "$candidate"
+      return 0
+    fi
+  done
+  return 1
+}
+
+svc_enable_start() {
+  local name="$1"
+  if [ "$INIT" = systemd ]; then
+    systemctl enable --now "$name" >/dev/null
+  elif [ "$INIT" = openrc ]; then
+    rc-update add "$name" default >/dev/null 2>&1 || true
+    rc-service "$name" start >/dev/null
+  fi
+}
+
+svc_restart() {
+  local name="$1"
+  if [ "$INIT" = systemd ]; then
+    systemctl restart "$name"
+  elif [ "$INIT" = openrc ]; then
+    rc-service "$name" restart
+  fi
+}
+
+svc_stop() {
+  local name="$1"
+  if [ "$INIT" = systemd ]; then
+    systemctl stop "$name" || true
+  elif [ "$INIT" = openrc ]; then
+    rc-service "$name" stop || true
+  fi
+}
+
+svc_reload() {
+  local name="$1"
+  if [ "$INIT" = systemd ]; then
+    systemctl reload "$name"
+  elif [ "$INIT" = openrc ]; then
+    rc-service "$name" reload || rc-service "$name" restart
+  fi
+}
+
+nginx_conf_target() {
+  local main="/etc/nginx/nginx.conf"
+  if [ -f "$main" ]; then
+    if grep -Eq 'include\s+/etc/nginx/conf\.d/\*\.conf|include\s+conf\.d/\*\.conf' "$main"; then
+      mkdir -p /etc/nginx/conf.d
+      echo "/etc/nginx/conf.d/vpngate-bridge.conf"
+      return 0
+    fi
+    if grep -Eq 'include\s+/etc/nginx/http\.d/\*\.conf|include\s+http\.d/\*\.conf' "$main"; then
+      mkdir -p /etc/nginx/http.d
+      echo "/etc/nginx/http.d/vpngate-bridge.conf"
+      return 0
+    fi
+    if grep -Eq 'include\s+/etc/nginx/vhosts\.d/\*\.conf|include\s+vhosts\.d/\*\.conf' "$main"; then
+      mkdir -p /etc/nginx/vhosts.d
+      echo "/etc/nginx/vhosts.d/vpngate-bridge.conf"
+      return 0
+    fi
+    if grep -Eq 'include\s+/etc/nginx/sites-enabled/' "$main"; then
+      mkdir -p /etc/nginx/sites-available /etc/nginx/sites-enabled
+      echo "/etc/nginx/sites-available/vpngate-bridge.conf"
+      return 0
+    fi
+  fi
+  mkdir -p /etc/nginx/conf.d
+  echo "/etc/nginx/conf.d/vpngate-bridge.conf"
+}
+
 while [ $# -gt 0 ]; do
   case "$1" in
     --domain) DOMAIN="${2:-}"; shift 2 ;;
@@ -90,9 +166,19 @@ done
 
 [ "$(id -u)" -eq 0 ] || die "run as root (sudo)"
 [ "$(uname -s)" = Linux ] || die "Linux required"
+
 if command -v apt-get >/dev/null; then PKG=apt
 elif command -v dnf >/dev/null; then PKG=dnf
-else die "unsupported OS: need apt-get (Debian/Ubuntu) or dnf (Oracle Linux 9 / RHEL 9)"; fi
+elif command -v yum >/dev/null; then PKG=yum
+elif command -v pacman >/dev/null; then PKG=pacman
+elif command -v zypper >/dev/null; then PKG=zypper
+elif command -v apk >/dev/null; then PKG=apk
+else die "unsupported Linux distribution: need apt-get, dnf, yum, pacman, zypper or apk"; fi
+
+if command -v systemctl >/dev/null && [ -d /run/systemd/system ]; then INIT=systemd
+elif command -v rc-service >/dev/null; then INIT=openrc
+else die "unsupported init system: systemd or OpenRC required"; fi
+
 [[ "$DOMAIN" =~ ^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+$ ]] \
   || die "--domain must be a DNS name such as bridge.example.com"
 if [ -n "$CERT$KEY" ]; then
@@ -114,43 +200,93 @@ fi
 SOURCE="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 [ -f "$SOURCE/vpngate_bridge/service.py" ] || die "run this script from a vpngate-bridge checkout"
 
-step "Installing packages"
-if [ "$PKG" = apt ]; then
-  export DEBIAN_FRONTEND=noninteractive
-  apt-get update -qq
-  PACKAGES="ca-certificates curl python3 iproute2 openssl nginx rsync"
-  [ -n "$EMAIL" ] && [ -z "$CERT" ] && PACKAGES="$PACKAGES certbot"
-  command -v docker >/dev/null || PACKAGES="$PACKAGES docker.io"
-  # shellcheck disable=SC2086
-  apt-get install -y -qq $PACKAGES >/dev/null
-else
-  # Oracle Linux 9 / RHEL 9: EPEL carries certbot, Docker CE its own repo.
-  dnf install -y -q oracle-epel-release-el9 2>/dev/null || dnf install -y -q epel-release
-  if ! command -v docker >/dev/null && [ ! -f /etc/yum.repos.d/docker-ce.repo ]; then
-    cat > /etc/yum.repos.d/docker-ce.repo <<EOF
+OS_ID=""
+if [ -f /etc/os-release ]; then
+  # shellcheck disable=SC1091
+  . /etc/os-release
+  OS_ID="${ID:-}"
+fi
+
+step "Installing packages ($PKG / $(uname -m))"
+case "$PKG" in
+  apt)
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get update -qq
+    PACKAGES="ca-certificates curl python3 iproute2 openssl nginx rsync"
+    [ -n "$EMAIL" ] && [ -z "$CERT" ] && PACKAGES="$PACKAGES certbot"
+    command -v docker >/dev/null || PACKAGES="$PACKAGES docker.io"
+    # shellcheck disable=SC2086
+    apt-get install -y -qq $PACKAGES >/dev/null
+    ;;
+  dnf|yum)
+    if [ "$OS_ID" = "fedora" ]; then
+      if ! command -v docker >/dev/null && [ ! -f /etc/yum.repos.d/docker-ce.repo ]; then
+        cat > /etc/yum.repos.d/docker-ce.repo <<'EOF'
+[docker-ce-stable]
+name=Docker CE Stable - $basearch
+baseurl=https://download.docker.com/linux/fedora/$releasever/$basearch/stable
+enabled=1
+gpgcheck=1
+gpgkey=https://download.docker.com/linux/fedora/gpg
+EOF
+      fi
+    else
+      el_ver="$(rpm -E '%{rhel}' 2>/dev/null || echo 9)"
+      "$PKG" install -y -q "oracle-epel-release-el${el_ver}" 2>/dev/null || "$PKG" install -y -q epel-release 2>/dev/null || true
+      if ! command -v docker >/dev/null && [ ! -f /etc/yum.repos.d/docker-ce.repo ]; then
+        cat > /etc/yum.repos.d/docker-ce.repo <<EOF
 [docker-ce-stable]
 name=Docker CE Stable - $(uname -m)
-baseurl=https://download.docker.com/linux/centos/$(rpm -E '%{rhel}')/$(uname -m)/stable
+baseurl=https://download.docker.com/linux/centos/${el_ver}/$(uname -m)/stable
 enabled=1
 gpgcheck=1
 gpgkey=https://download.docker.com/linux/centos/gpg
 EOF
-  fi
-  PACKAGES="ca-certificates curl python3 iproute openssl nginx rsync iptables-nft"
-  [ -n "$EMAIL" ] && [ -z "$CERT" ] && PACKAGES="$PACKAGES certbot"
-  command -v docker >/dev/null || PACKAGES="$PACKAGES docker-ce docker-ce-cli containerd.io"
-  # --allowerasing: EL images ship curl-minimal, whose version can skew
-  # against the curl in the repos; without it the solver refuses the job.
-  # shellcheck disable=SC2086
-  dnf install -y -q --allowerasing $PACKAGES >/dev/null
-  # EPEL ships iptables-legacy, which can win docker-ce's (iptables-nft or
-  # iptables) dependency and fail on EL9 nf_tables kernels without iptable_nat.
-  if [ -x /usr/sbin/iptables-nft ] && command -v alternatives >/dev/null; then
-    alternatives --set iptables /usr/sbin/iptables-nft >/dev/null 2>&1 || true
-  fi
-fi
-systemctl enable --now docker >/dev/null
-python3 -c 'import sys; sys.exit(sys.version_info < (3, 9))' || die "Python 3.9+ required"
+      fi
+    fi
+    PACKAGES="ca-certificates curl python3 iproute openssl nginx rsync iptables-nft"
+    [ -n "$EMAIL" ] && [ -z "$CERT" ] && PACKAGES="$PACKAGES certbot"
+    command -v docker >/dev/null || PACKAGES="$PACKAGES docker-ce docker-ce-cli containerd.io"
+    if [ "$PKG" = dnf ]; then
+      # --allowerasing: EL images ship curl-minimal, whose version can skew
+      # against the curl in the repos; without it the solver refuses the job.
+      # shellcheck disable=SC2086
+      dnf install -y -q --allowerasing $PACKAGES >/dev/null
+    else
+      # shellcheck disable=SC2086
+      yum install -y -q $PACKAGES >/dev/null
+    fi
+    # EPEL ships iptables-legacy, which can win docker-ce's (iptables-nft or
+    # iptables) dependency and fail on EL nf_tables kernels without iptable_nat.
+    if [ -x /usr/sbin/iptables-nft ] && command -v alternatives >/dev/null; then
+      alternatives --set iptables /usr/sbin/iptables-nft >/dev/null 2>&1 || true
+    fi
+    ;;
+  pacman)
+    PACKAGES="ca-certificates curl python iproute2 openssl nginx rsync"
+    [ -n "$EMAIL" ] && [ -z "$CERT" ] && PACKAGES="$PACKAGES certbot"
+    command -v docker >/dev/null || PACKAGES="$PACKAGES docker"
+    # shellcheck disable=SC2086
+    pacman -Sy --noconfirm --needed $PACKAGES >/dev/null
+    ;;
+  zypper)
+    PACKAGES="ca-certificates curl python3 iproute2 openssl nginx rsync"
+    [ -n "$EMAIL" ] && [ -z "$CERT" ] && PACKAGES="$PACKAGES certbot"
+    command -v docker >/dev/null || PACKAGES="$PACKAGES docker"
+    # shellcheck disable=SC2086
+    zypper --non-interactive install -y $PACKAGES >/dev/null
+    ;;
+  apk)
+    PACKAGES="bash ca-certificates curl python3 iproute2 openssl nginx rsync"
+    [ -n "$EMAIL" ] && [ -z "$CERT" ] && PACKAGES="$PACKAGES certbot"
+    command -v docker >/dev/null || PACKAGES="$PACKAGES docker"
+    # shellcheck disable=SC2086
+    apk add --no-cache $PACKAGES >/dev/null
+    ;;
+esac
+
+svc_enable_start docker
+PYTHON_BIN="$(find_python)" || die "Python 3.9+ required"
 modprobe tun 2>/dev/null || true
 [ -c /dev/net/tun ] || die "/dev/net/tun is unavailable (enable TUN for this VPS)"
 
@@ -207,7 +343,7 @@ elif [ "$SELF_SIGNED" -eq 1 ]; then
 else
   CERT="/etc/letsencrypt/live/$DOMAIN/fullchain.pem" KEY="/etc/letsencrypt/live/$DOMAIN/privkey.pem"
   if [ ! -f "$CERT" ]; then
-    systemctl stop nginx || true
+    svc_stop nginx
     if [ -n "$ACME_SERVER" ]; then
       certbot certonly --standalone --non-interactive --agree-tos --server "$ACME_SERVER" -m "$EMAIL" -d "$DOMAIN"
     else
@@ -219,34 +355,40 @@ else
   install -d /etc/letsencrypt/renewal-hooks/deploy
   cat > /etc/letsencrypt/renewal-hooks/deploy/vpngate-bridge.sh <<'HOOK'
 #!/bin/sh
-# The pre hook stops nginx for the standalone challenge, so reload only
-# when it is actually running (a reload on a stopped unit just prints noise).
-if systemctl is-active --quiet nginx; then systemctl reload nginx; fi
-systemctl try-restart vpngate-bridge || true
+if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+  if systemctl is-active --quiet nginx; then systemctl reload nginx; fi
+  systemctl try-restart vpngate-bridge || true
+elif command -v rc-service >/dev/null 2>&1; then
+  if rc-service nginx status >/dev/null 2>&1; then rc-service nginx reload || rc-service nginx restart; fi
+  if rc-service vpngate-bridge status >/dev/null 2>&1; then rc-service vpngate-bridge restart; fi
+fi
 HOOK
   chmod 0755 /etc/letsencrypt/renewal-hooks/deploy/vpngate-bridge.sh
   # Renewal uses the standalone authenticator on port 80, which nginx holds,
-  # so stop nginx before the challenge and start it back afterwards. Without
-  # these hooks the first scheduled renewal fails with "Could not bind TCP
-  # port 80": the initial issuance works because install.sh stops nginx
-  # first, and a renewal inside the authorization reuse window skips the
-  # challenge entirely and hides the problem.
+  # so stop nginx before the challenge and start it back afterwards.
   install -d /etc/letsencrypt/renewal-hooks/pre /etc/letsencrypt/renewal-hooks/post
   cat > /etc/letsencrypt/renewal-hooks/pre/vpngate-bridge.sh <<'HOOK'
 #!/bin/sh
-systemctl stop nginx || true
+if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+  systemctl stop nginx || true
+elif command -v rc-service >/dev/null 2>&1; then
+  rc-service nginx stop || true
+fi
 HOOK
   cat > /etc/letsencrypt/renewal-hooks/post/vpngate-bridge.sh <<'HOOK'
 #!/bin/sh
-systemctl start nginx || true
+if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+  systemctl start nginx || true
+elif command -v rc-service >/dev/null 2>&1; then
+  rc-service nginx start || true
+fi
 HOOK
   chmod 0755 /etc/letsencrypt/renewal-hooks/pre/vpngate-bridge.sh /etc/letsencrypt/renewal-hooks/post/vpngate-bridge.sh
-  # certbot ships a twice-daily renew timer; on EL9 it is disabled by
-  # default, so arm it here (on Debian it is already enabled and running;
-  # harmless). --now matters: enable alone only starts it after a reboot.
-  for timer in certbot-renew.timer certbot.timer; do
-    systemctl enable --now "$timer" 2>/dev/null || true
-  done
+  if [ "$INIT" = systemd ]; then
+    for timer in certbot-renew.timer certbot.timer; do
+      systemctl enable --now "$timer" 2>/dev/null || true
+    done
+  fi
 fi
 
 step "Writing service configuration"
@@ -258,22 +400,74 @@ VGB_HOSTNAME="$DOMAIN"
 VGB_CERTIFICATE="$CERT"
 VGB_KEY="$KEY"
 VGB_NETWORK="$NETWORK"
+VGB_PYTHON="$PYTHON_BIN"
 VGB_EXTRA_ARGS="${EXTRA# }"
 ENV
-install -m 0644 "$PREFIX/deploy/vpngate-bridge.service" /etc/systemd/system/vpngate-bridge.service
+
+if [ "$INIT" = systemd ]; then
+  sed "s#/usr/bin/python3#${PYTHON_BIN}#g" "$PREFIX/deploy/vpngate-bridge.service" > /etc/systemd/system/vpngate-bridge.service
+  chmod 0644 /etc/systemd/system/vpngate-bridge.service
+else
+  cat > /etc/init.d/vpngate-bridge <<OPENRC
+#!/sbin/openrc-run
+description="VPNGate bridge controller"
+directory="/opt/vpngate-bridge"
+command="${PYTHON_BIN}"
+command_background="yes"
+pidfile="/run/vpngate-bridge.pid"
+retry="TERM/120/KILL/5"
+output_log="/var/log/vpngate-bridge.log"
+error_log="/var/log/vpngate-bridge.log"
+
+depend() {
+  need docker net
+}
+
+start_pre() {
+  install -d -m 0700 /var/lib/vpngate-bridge
+  set -a
+  . /etc/vpngate-bridge/panel.env
+  . /etc/vpngate-bridge/bridge.env
+  set +a
+  "${PYTHON_BIN}" -m vpngate_bridge.doctor --skip panel --network "\${VGB_NETWORK}" \
+    --hostname "\${VGB_HOSTNAME}" --certificate "\${VGB_CERTIFICATE}" --key "\${VGB_KEY}" \
+    --state-dir /var/lib/vpngate-bridge
+}
+
+start() {
+  ebegin "Starting vpngate-bridge"
+  set -a
+  . /etc/vpngate-bridge/panel.env
+  . /etc/vpngate-bridge/bridge.env
+  set +a
+  # shellcheck disable=SC2086
+  start-stop-daemon --start --background --make-pidfile --pidfile "\${pidfile}" \
+    --chdir "\${directory}" --stdout "\${output_log}" --stderr "\${error_log}" \
+    --exec "\${command}" -- -m vpngate_bridge.service --state-dir /var/lib/vpngate-bridge \
+    --network "\${VGB_NETWORK}" --hostname "\${VGB_HOSTNAME}" \
+    --certificate "\${VGB_CERTIFICATE}" --key "\${VGB_KEY}" \${VGB_EXTRA_ARGS:-}
+  eend \$?
+}
+OPENRC
+  chmod 0755 /etc/init.d/vpngate-bridge
+fi
 install -m 0755 "$PREFIX/scripts/vgb" /usr/local/bin/vgb
 
 step "Configuring nginx (HTTPS subscriptions only)"
+NGINX_CONF="$(nginx_conf_target)"
 sed -e "s#bridge.example.com#$DOMAIN#g" \
     -e "s#/etc/vpngate-bridge/tls/fullchain.pem#$CERT#" \
     -e "s#/etc/vpngate-bridge/tls/privkey.pem#$KEY#" \
-    "$PREFIX/deploy/nginx.conf" > /etc/nginx/conf.d/vpngate-bridge.conf
+    "$PREFIX/deploy/nginx.conf" > "$NGINX_CONF"
+if [[ "$NGINX_CONF" == /etc/nginx/sites-available/* ]]; then
+  ln -sf "$NGINX_CONF" /etc/nginx/sites-enabled/vpngate-bridge.conf
+fi
 nginx -t -q
 if command -v selinuxenabled >/dev/null && selinuxenabled && command -v setsebool >/dev/null; then
   setsebool -P httpd_can_network_connect 1 >/dev/null
 fi
-systemctl enable --now nginx >/dev/null
-systemctl reload nginx
+svc_enable_start nginx
+svc_reload nginx
 
 if [ "$FIREWALL" -eq 1 ]; then
   if command -v ufw >/dev/null && ufw status 2>/dev/null | grep -q 'Status: active'; then
@@ -282,7 +476,7 @@ if [ "$FIREWALL" -eq 1 ]; then
     ufw allow 443/tcp >/dev/null
     ufw allow 20000:60000/tcp >/dev/null
     ufw allow 20000:60000/udp >/dev/null
-  elif command -v firewall-cmd >/dev/null && systemctl is-active --quiet firewalld; then
+  elif command -v firewall-cmd >/dev/null && [ "$INIT" = systemd ] && systemctl is-active --quiet firewalld; then
     step "Opening firewall ports"
     firewall-cmd --permanent --add-service=http --add-service=https >/dev/null
     firewall-cmd --permanent --add-port=20000-60000/tcp --add-port=20000-60000/udp >/dev/null
@@ -314,20 +508,25 @@ set -a
 # shellcheck disable=SC1090
 . "$PANEL_ENV"
 set +a
-(cd "$PREFIX" && python3 -m vpngate_bridge.setup_panel --wait 90 --add-client "$FIRST_USER" --if-none)
+(cd "$PREFIX" && "$PYTHON_BIN" -m vpngate_bridge.setup_panel --wait 90 --add-client "$FIRST_USER" --if-none)
 
 step "Preflight check"
-(cd "$PREFIX" && python3 -m vpngate_bridge.doctor --network "$NETWORK" --hostname "$DOMAIN" \
+(cd "$PREFIX" && "$PYTHON_BIN" -m vpngate_bridge.doctor --network "$NETWORK" --hostname "$DOMAIN" \
   --certificate "$CERT" --key "$KEY") || die "preflight failed; fix the FAIL lines and re-run"
 
 step "Starting vpngate-bridge"
-systemctl daemon-reload
-systemctl enable vpngate-bridge >/dev/null
-systemctl restart vpngate-bridge
+if [ "$INIT" = systemd ]; then
+  systemctl daemon-reload
+  systemctl enable vpngate-bridge >/dev/null
+  systemctl restart vpngate-bridge
+else
+  rc-update add vpngate-bridge default >/dev/null 2>&1 || true
+  svc_restart vpngate-bridge
+fi
 
 cat <<DONE
 
-Installed. The first VPNGate scan probes relays one by one and can take
+Installed ($PKG / $INIT / $(uname -m)). The first VPNGate scan probes relays one by one and can take
 10-30 minutes; if nothing qualifies the service retries every 5 minutes.
 
   vgb status          service state

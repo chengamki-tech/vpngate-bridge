@@ -17,7 +17,7 @@ VPNGate servers are operated by volunteers; see VPNGate's [logging policy](https
 
 ## Quick start (one host)
 
-On a fresh Debian/Ubuntu or Oracle Linux 9 / RHEL 9 VPS with TUN enabled and a DNS name pointing at it:
+On a fresh Linux VPS (Debian/Ubuntu, RHEL/Oracle/Rocky/Alma/CentOS/Fedora, Arch, openSUSE, or Alpine; `x86_64`/`arm64`/other Docker-supported architectures) with TUN enabled and a DNS name pointing at it:
 
 ```sh
 git clone https://github.com/chengamki-tech/vpngate-bridge.git

@@ -2,9 +2,12 @@
 # Day-to-day helper for an installed vpngate-bridge (see scripts/install.sh).
 set -euo pipefail
 
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"
+
 PREFIX="/opt/vpngate-bridge"
 CONF="/etc/vpngate-bridge"
 STATE="/var/lib/vpngate-bridge"
+PYTHON_BIN="${VGB_PYTHON:-python3}"
 
 usage() {
   cat <<'USAGE'
@@ -31,13 +34,24 @@ Usage: vgb COMMAND
 USAGE
 }
 
+use_systemd() {
+  command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]
+}
+
 case "${1:-}" in
   -h|--help|help|"") usage; exit 0 ;;
   version|--version|-V)
     if [ -d "$PREFIX" ]; then
       cd "$PREFIX"
     fi
-    python3 -m vpngate_bridge.cli version
+    if [ -r "$CONF/bridge.env" ]; then
+      set -a
+      # shellcheck disable=SC1091
+      . "$CONF/bridge.env"
+      set +a
+      PYTHON_BIN="${VGB_PYTHON:-$PYTHON_BIN}"
+    fi
+    "$PYTHON_BIN" -m vpngate_bridge.cli version
     exit 0
     ;;
 esac
@@ -51,14 +65,19 @@ load_env() {
   # shellcheck disable=SC1091
   . "$CONF/bridge.env"
   set +a
+  PYTHON_BIN="${VGB_PYTHON:-$PYTHON_BIN}"
   cd "$PREFIX"
 }
 
 case "${1:-}" in
   status)
-    systemctl --no-pager status vpngate-bridge | head -n 5 || true
+    if use_systemd; then
+      systemctl --no-pager status vpngate-bridge | head -n 5 || true
+    elif command -v rc-service >/dev/null 2>&1; then
+      rc-service vpngate-bridge status || true
+    fi
     if [ -f "$STATE/routes.json" ]; then
-      python3 - "$STATE/routes.json" <<'PY'
+      "$PYTHON_BIN" - "$STATE/routes.json" <<'PY'
 import json, sys
 countries = json.load(open(sys.argv[1])).get('countries', {})
 print(f'{len(countries)} exit route(s):')
@@ -68,43 +87,58 @@ PY
     fi
     [ -f "$STATE/access.json" ] && echo "subscriptions: ready (vgb links)" || echo "subscriptions: not ready yet"
     ;;
-  logs) journalctl -u vpngate-bridge -f -n 100 ;;
-  links) load_env; python3 -m vpngate_bridge.links --state-dir "$STATE" ;;
-  users) load_env; python3 -m vpngate_bridge.setup_panel --wait 5 --list ;;
+  logs)
+    if use_systemd; then
+      journalctl -u vpngate-bridge -f -n 100
+    else
+      tail -n 100 -f /var/log/vpngate-bridge.log
+    fi
+    ;;
+  links) load_env; "$PYTHON_BIN" -m vpngate_bridge.links --state-dir "$STATE" ;;
+  users) load_env; "$PYTHON_BIN" -m vpngate_bridge.setup_panel --wait 5 --list ;;
   add-user)
     [ -n "${2:-}" ] || { usage >&2; exit 2; }
     load_env
-    python3 -m vpngate_bridge.setup_panel --wait 5 --add-client "$2" --total-gb "${3:-0}" --days "${4:-0}"
+    "$PYTHON_BIN" -m vpngate_bridge.setup_panel --wait 5 --add-client "$2" --total-gb "${3:-0}" --days "${4:-0}"
     ;;
   gateways|socks5-list|vpngate-servers)
     load_env
-    python3 -m vpngate_bridge.cli "$1"
+    "$PYTHON_BIN" -m vpngate_bridge.cli "$1"
     ;;
   create-gateway)
     [ -n "${2:-}" ] || { usage >&2; exit 2; }
     load_env
-    python3 -m vpngate_bridge.cli create-gateway "$2" --sources "${3:-both}" --count "${4:-4}"
+    "$PYTHON_BIN" -m vpngate_bridge.cli create-gateway "$2" --sources "${3:-both}" --count "${4:-4}"
     ;;
   delete-gateway)
     [ -n "${2:-}" ] || { usage >&2; exit 2; }
     load_env
-    python3 -m vpngate_bridge.cli delete-gateway "$2"
+    "$PYTHON_BIN" -m vpngate_bridge.cli delete-gateway "$2"
     ;;
   swap-exit|enable-exit|disable-exit)
     [ -n "${2:-}" ] && [ -n "${3:-}" ] || { usage >&2; exit 2; }
     load_env
-    python3 -m vpngate_bridge.cli "$1" "$2" "$3"
+    "$PYTHON_BIN" -m vpngate_bridge.cli "$1" "$2" "$3"
     ;;
   doctor)
     load_env
-    python3 -m vpngate_bridge.doctor --network "$VGB_NETWORK" --hostname "$VGB_HOSTNAME" \
+    "$PYTHON_BIN" -m vpngate_bridge.doctor --network "$VGB_NETWORK" --hostname "$VGB_HOSTNAME" \
       --certificate "$VGB_CERTIFICATE" --key "$VGB_KEY" --state-dir "$STATE"
     ;;
   reconcile)
     shift
     load_env
-    python3 -m vpngate_bridge.reconcile --state-dir "$STATE" "$@"
+    "$PYTHON_BIN" -m vpngate_bridge.reconcile --state-dir "$STATE" "$@"
     ;;
-  start|stop|restart) systemctl "$1" vpngate-bridge ;;
+  start|stop|restart)
+    if use_systemd; then
+      systemctl "$1" vpngate-bridge
+    elif command -v rc-service >/dev/null 2>&1; then
+      rc-service vpngate-bridge "$1"
+    else
+      echo "vgb: no supported init system (systemd or OpenRC)" >&2
+      exit 1
+    fi
+    ;;
   *) usage >&2; exit 2 ;;
 esac

@@ -4,7 +4,7 @@
 
 ## 准备
 
-- 一台全新的 Debian / Ubuntu 或 Oracle Linux 9 / RHEL 9 VPS，root 权限，已开启 TUN（`/dev/net/tun` 存在）。
+- 一台全新的主流 Linux VPS（支持 Debian / Ubuntu、RHEL / Oracle / Rocky / Alma / CentOS / Fedora、Arch、openSUSE、Alpine，以及 `x86_64` / `arm64` 等 Docker 支持架构），root 权限，已开启 TUN（`/dev/net/tun` 存在）。
 - 一个解析到这台机器的域名，例如 `bridge.example.com`。
 - 防火墙/安全组放行：80、443（TCP），20000–60000（TCP 给 VLESS，UDP 给 Hysteria2）。
 

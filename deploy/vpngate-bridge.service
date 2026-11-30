@@ -8,6 +8,7 @@ Wants=network-online.target
 Type=simple
 User=root
 WorkingDirectory=/opt/vpngate-bridge
+Environment="PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 # panel.env: PANEL_URL, PANEL_USERNAME, PANEL_PASSWORD (mode 0600).
 # bridge.env: VGB_HOSTNAME, VGB_CERTIFICATE, VGB_KEY, VGB_NETWORK and
 # optional VGB_EXTRA_ARGS such as "--countries US,JP --max-countries 4".
