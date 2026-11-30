@@ -183,12 +183,15 @@ def serve(args, stop_event):
         removed = gateways.cleanup_orphans()
         if removed:
             logging.info('removed %d orphan gateways from this deployment instance', removed)
-        # Gateways an operator created (countries and exit counts of their
-        # choice) are restored as created; only without any is discovery automatic.
+        # Saved gateways are restored as created; the --countries flag still
+        # discovers its other countries (without the flag, saved gateways replace discovery).
         intent_path = args.state_dir / 'gateways.json'
         intents = GatewayManager.load_intents(intent_path)
-        ranked = [] if intents else scan_ranked(
-            filter_countries(fetch(), args.countries.split(',') if args.countries else ()),
+        flag_countries = [code.strip().upper() for code in args.countries.split(',')
+                          if code.strip()] if args.countries else []
+        discover = [code for code in flag_countries if code not in intents]
+        ranked = [] if intents and not discover else scan_ranked(
+            filter_countries(fetch(), discover if intents else flag_countries),
             gateways, os.environ.get('IPAPI_IS_KEY'), blacklist.active(time.time()),
             blacklist=blacklist, stop_event=stop_event)
         if stop_event.is_set():
@@ -203,7 +206,8 @@ def serve(args, stop_event):
                 exits = [exit for exit in exits if exit.country in allowed_countries]
             return exits
 
-        socks5_exits = load_socks5_exits() if args.socks5_exits is not None and not intents else []
+        socks5_exits = [exit for exit in load_socks5_exits() if exit.country not in intents] \
+            if args.socks5_exits is not None else []
         socks5_ranked = scan_socks5(socks5_exits, os.environ.get('IPAPI_IS_KEY'), blacklist.active(time.time()),
                                     blacklist=blacklist, stop_event=stop_event) if socks5_exits else []
         if stop_event.is_set():
