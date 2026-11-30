@@ -105,3 +105,9 @@ If only the controller dies, the bridge stops by itself when its 10-second lease
 ## Certificate renewal
 
 The bridge bind-mounts the certificate at container start. The Let's Encrypt deploy hook written by the installer reloads nginx and runs `systemctl try-restart vpngate-bridge`. A normal restart closes the accounting epoch cleanly and the new bridge serves the renewed certificate. The restart rescans exits, so subscriptions are briefly unavailable.
+
+## Soak and failover measurement
+
+`scripts/soak.sh up|load|down` runs the bridge for an hour on a shared host in its own namespace (own directory, panel, Docker network, images and loopback ports; teardown removes only what it created). `gateway/soak_load.py` drives TCP and UDP exit-IP probes through real sing-box clients over both protocols and kills the active gateway container on purpose.
+
+Measured on a 1-CPU, 5.6 GB host (JP, one exit, 2026-11-30, bridge f0f7130): before the kill 100% of probes succeeded (load 0.1-0.35); after the kill all four streams (VLESS and Hysteria2, TCP and UDP) were down for 24 minutes (1445-1466 s) until the healer replaced the gateway, then 100% again on a different exit IP. That delay follows the specified healer (10-minute checks, replacement after two consecutive failures plus serial candidate probing); a swap through the management API is immediate. Memory stayed above 4 GB available and the host never went over load 1.9.
