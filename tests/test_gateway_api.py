@@ -375,12 +375,13 @@ class GatewayApiTests(unittest.TestCase):
 
     def test_delete_cancels_a_running_create_of_that_country(self):
         base = self.start_server()
-        started = threading.Event()
+        started, wound_down = threading.Event(), threading.Event()
 
         def scan_until_cancelled(*args, stop_event=None, **kwargs):
             started.set()
             self.assertIsNotNone(stop_event)
             stop_event.wait(10)
+            wound_down.wait(10)  # a real probe in flight finishes before the scan returns
             return [(self.exits[0], measurement('8.8.4.4'))]
 
         with patch('vpngate_bridge.gateway_api.scan_socks5', side_effect=scan_until_cancelled), \
@@ -391,6 +392,9 @@ class GatewayApiTests(unittest.TestCase):
             self.assertTrue(started.wait(5))
             status, body = self.request(base, '/gateways/US', 'DELETE')
             self.assertEqual((status, body), (200, {'country': 'US', 'removed': []}))
+            # The panel's edit re-creates at once, before the old scan has returned.
+            self.assertFalse(self.manager.has_gateway('US'))
+            wound_down.set()
             deadline = time.monotonic() + 5
             while self.manager.get_job(job['jobId'])['status'] in ('pending', 'running'):
                 self.assertLess(time.monotonic(), deadline)

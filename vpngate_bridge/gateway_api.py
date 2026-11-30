@@ -528,7 +528,8 @@ class GatewayManager:
     def delete_gateway(self, country):
         country = _normalize_country(country)
         with self._state:
-            creating = self._creating.get(country)
+            # Popped, not just set: a re-create may start while the old scan winds down.
+            creating = self._creating.pop(country, None)
             if creating is not None:
                 creating.set()
         with self.pool.batch_changes(), self._lock:
