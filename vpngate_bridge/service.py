@@ -87,6 +87,10 @@ def parser():
                          help='0600 JSON file of static SOCKS5 exits, e.g. /etc/vpngate-bridge/socks5-exits.json')
     command.add_argument('--countries', default=None,
                          help='comma-separated country codes to scan, e.g. US; unset scans every country')
+    command.add_argument('--health-interval', default=600, type=int,
+                         help='seconds between health checks (default 600, minimum 10)')
+    command.add_argument('--health-failures', default=2, type=int,
+                         help='consecutive failed checks before an exit is replaced (default 2)')
     command.add_argument('--cpus', default=.5, type=float)
     command.add_argument('--memory-mb', default=128, type=int)
     command.add_argument('--gateway-image', default='vpngate-gateway')
@@ -137,6 +141,8 @@ def serve(args, stop_event):
             or args.max_exits < 0 or args.max_exits_per_country < 0
             or args.gateway_api_port in (args.subscription_port, args.stats_port)):
         raise ValueError('invalid listener ports or exit limits')
+    if args.health_interval < 10 or args.health_failures < 1:
+        raise ValueError('health interval must be >= 10 seconds and failures >= 1')
     args.state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     if args.state_dir.is_symlink() or stat.S_IMODE(args.state_dir.stat().st_mode) & 0o077:
         raise ValueError('state directory must be private (mode 0700) and not a symlink')
@@ -299,6 +305,7 @@ def serve(args, stop_event):
                     logging.warning('gateway management API unavailable (%s); continuing without it',
                                     type(exc).__name__)
             healer = Healer(pool, blacklist, args.state_dir / 'health.sqlite3',
+                            interval=args.health_interval, failures=args.health_failures,
                             socks5_loader=load_socks5_exits if args.socks5_exits is not None else None)
             healer_thread = threading.Thread(target=healer.run, args=(stop_event,), daemon=True)
             try:

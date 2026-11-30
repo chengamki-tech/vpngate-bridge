@@ -30,7 +30,12 @@ def check_route(route):
 
 
 class Healer:
-    def __init__(self, pool, blacklist, state_path, *, fetcher=fetch, check=check_route, socks5_loader=None):
+    def __init__(self, pool, blacklist, state_path, *, fetcher=fetch, check=check_route, socks5_loader=None,
+                 interval=600, failures=2):
+        # Defaults are the specified policy: check every 10 minutes, replace after two failures.
+        if type(interval) is not int or interval < 10 or type(failures) is not int or failures < 1:
+            raise ValueError('health interval must be >= 10 seconds and failures >= 1')
+        self.interval, self.failure_limit = interval, failures
         self.pool, self.blacklist, self.state_path = pool, blacklist, state_path
         self.fetcher, self.check = fetcher, check
         self.socks5_loader = socks5_loader
@@ -64,7 +69,7 @@ class Healer:
             strikes, strike_since, replaced_at = row[4:] if row is not None else (0, 0, 0)
             if not pending:
                 failures = 0 if healthy else failures + 1
-                pending = int(failures >= 2)
+                pending = int(failures >= self.failure_limit)
             db.execute('INSERT OR REPLACE INTO health VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
                        (route.exit_id, route.server_ip, route.exit_ip, failures, pending,
                         strikes, strike_since, replaced_at))
@@ -199,4 +204,4 @@ class Healer:
                 self.tick()
             except Exception:
                 logging.exception('gateway health cycle failed; it will be retried')
-            stop_event.wait(max(0, 600 - (time.monotonic() - started)))
+            stop_event.wait(max(0, self.interval - (time.monotonic() - started)))

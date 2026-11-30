@@ -108,6 +108,25 @@ class HealerTests(unittest.TestCase):
             self.assertEqual(pool.events, [('remove', 'jp-vg-02'), ('replace', 'jp-vg-02')])
             self.assertEqual(set(scanner.call_args.args[0]), {'JP'})
 
+    def test_failures_threshold_is_configurable_so_one_failed_check_can_replace(self):
+        with tempfile.TemporaryDirectory() as directory:
+            pool = FakePool(ActiveRoute('JP', '8.8.8.8', '8.8.4.4', '172.18.0.2', 1080, 20000, 20001))
+            blacklist = Blacklist(Path(directory) / 'blacklist.sqlite')
+            candidate = Candidate('1.1.1.1', 'JP', 1, 1, 'x')
+            result = Measurement('JP', 'JP', '1.0.0.1', False, (100,)*3, 1, 1)
+            healer = Healer(pool, blacklist, Path(directory) / 'health.sqlite', failures=1,
+                            fetcher=lambda: {'JP': [candidate]}, check=lambda _: False)
+            with patch('vpngate_bridge.healer.scan', return_value={'JP': (candidate, result)}):
+                healer.tick(now=100)
+            self.assertEqual(pool.events, [('remove', 'JP'), ('replace', 'JP')])
+
+    def test_invalid_health_settings_are_rejected(self):
+        with tempfile.TemporaryDirectory() as directory:
+            for kwargs in ({'failures': 0}, {'interval': 5}, {'failures': True}):
+                with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
+                    Healer(FakePool(ActiveRoute('JP', '8.8.8.8', '8.8.4.4', '172.18.0.2', 1080, 20000, 20001)),
+                           Blacklist(Path(directory) / 'b.sqlite'), Path(directory) / 'h.sqlite', **kwargs)
+
     def test_success_resets_failures_and_pending_country_retries(self):
         with tempfile.TemporaryDirectory() as directory:
             pool = FakePool(ActiveRoute('JP', '8.8.8.8', '8.8.4.4', '172.18.0.2', 1080, 20000, 20001))
