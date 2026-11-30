@@ -2,9 +2,10 @@
 
 A normal stop, or a controller crash where the bridge outlives it and
 stops on lease expiry, leaves a validated final snapshot that the service
-finishes by itself on its next start. Only a hard bridge loss (host
-crash, OOM kill, power loss) leaves an epoch with no verified final
-counters; the service then refuses to start rather than guess.
+finishes by itself on its next start. A hard bridge loss (host crash, OOM
+kill, power loss) leaves an epoch with no verified final counters; the
+service closes it at the last sample on its next start. Run this command
+instead while the service is stopped to inspect or close such an epoch.
 
 This command shows that epoch (dry run by default). With
 --accept-last-sample it closes the epoch at the last counters the ledger

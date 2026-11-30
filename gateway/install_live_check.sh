@@ -75,11 +75,12 @@ case "$1" in
     docker kill "$container" >/dev/null
     wait_stopped
     ls "$STATE"/recovery-*.json >/dev/null
-    # The service recovers gracefully: a missing final snapshot is reconciled
-    # from the last sample, the run is cleaned up, and a fresh run starts.
+    since="$(date '+%Y-%m-%d %H:%M:%S')"
+    # The service closes the lost run at its last sample on start; vgb reconcile
+    # cannot run meanwhile because the running service holds scan.lock.
     systemctl start vpngate-bridge
     wait_ready
-    vgb reconcile | grep -q 'nothing to reconcile'
+    journalctl -u vpngate-bridge --since "$since" --no-pager | grep -q 'reconciling at last sample and starting fresh'
     ;;
   *) echo "usage: $0 ready|renew|controller-crash|hard-crash" >&2; exit 2 ;;
 esac

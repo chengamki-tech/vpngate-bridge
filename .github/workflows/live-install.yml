@@ -24,7 +24,7 @@ jobs:
         run: sudo bash gateway/install_live_check.sh renew
       - name: Controller-only crash finishes its epoch automatically on restart
         run: sudo bash gateway/install_live_check.sh controller-crash
-      - name: Hard bridge loss is blocked, then reconciled with an audit entry
+      - name: Hard bridge loss is closed at its last sample and the service comes back
         run: sudo bash gateway/install_live_check.sh hard-crash
       - if: always()
         run: sudo vgb status || true
