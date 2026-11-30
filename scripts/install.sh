@@ -121,7 +121,7 @@ else
     cat > /etc/yum.repos.d/docker-ce.repo <<EOF
 [docker-ce-stable]
 name=Docker CE Stable - $(uname -m)
-baseurl=https://download.docker.com/linux/centos/$(rpm -E %{rhel})/$(uname -m)/stable
+baseurl=https://download.docker.com/linux/centos/$(rpm -E '%{rhel}')/$(uname -m)/stable
 enabled=1
 gpgcheck=1
 gpgkey=https://download.docker.com/linux/centos/gpg
