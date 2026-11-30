@@ -32,6 +32,7 @@ class Exit:
     hy2_port: int
     socks_user: str = None
     socks_pass: str = None
+    tcp_only: bool = False
 
 
 @dataclass(frozen=True)
@@ -43,10 +44,11 @@ class Country:
     vless_port: int
     hy2_port: int
     country: str = None
+    tcp_only: bool = False
 
     def as_exit(self):
         return Exit(self.code, self.country or self.code, label_from_slug(self.code), self.socks_host,
-                    self.socks_port, self.vless_port, self.hy2_port)
+                    self.socks_port, self.vless_port, self.hy2_port, tcp_only=self.tcp_only)
 
 
 def build_config(countries, clients, certificate_path, key_path, *, stats_port=10085):
@@ -119,7 +121,7 @@ def build_config(countries, clients, certificate_path, key_path, *, stats_port=1
         ])
         outbound = {'type': 'socks', 'tag': 'socks-' + tag, 'server': server,
                     'server_port': exit.socks_port, 'version': '5'}
-        if exit.socks_user is not None:
+        if exit.socks_user is not None or exit.tcp_only:
             # Static SOCKS5 providers rarely relay UDP; keep them TCP-only.
             # VPNGate gateways relay UDP ASSOCIATE through their tunnel.
             outbound['network'] = 'tcp'

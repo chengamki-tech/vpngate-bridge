@@ -10,12 +10,40 @@ from dataclasses import replace
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock, patch
 
+from vpngate_bridge.bridge import Client, build_config
 from vpngate_bridge.pool import ActiveRoute
 from vpngate_bridge.router import GatewayRouter
 
 
 class Echo(socketserver.BaseRequestHandler):
     def handle(self):
+        while True:
+            data = self.request.recv(65536)
+            if not data:
+                return
+            self.request.sendall(self.server.prefix + data)
+
+
+class Socks5Upstream(socketserver.BaseRequestHandler):
+    """A static SOCKS5 proxy that demands RFC 1929 credentials, then echoes."""
+
+    def handle(self):
+        read = lambda n: self.request.recv(n, socket.MSG_WAITALL)
+        version, count = read(2)
+        methods = read(count)
+        self.server.greetings.append((version, methods))
+        if 2 not in methods:
+            self.request.sendall(b'\x05\xff')
+            return
+        self.request.sendall(b'\x05\x02')
+        read(1)
+        user = read(read(1)[0]).decode()
+        password = read(read(1)[0]).decode()
+        self.server.credentials.append((user, password))
+        if (user, password) != self.server.expected:
+            self.request.sendall(b'\x01\x01')
+            return
+        self.request.sendall(b'\x01\x00')
         while True:
             data = self.request.recv(65536)
             if not data:
@@ -44,6 +72,69 @@ class RouterTests(unittest.TestCase):
         threading.Thread(target=backend.serve_forever, daemon=True).start()
         self.backends.append(backend)
         return backend.server_address[1]
+
+    def socks5_upstream(self, prefix, user, password):
+        upstream = socketserver.ThreadingTCPServer(('127.0.0.1', 0), Socks5Upstream)
+        upstream.daemon_threads = True
+        upstream.prefix, upstream.expected = prefix, (user, password)
+        upstream.greetings, upstream.credentials = [], []
+        threading.Thread(target=upstream.serve_forever, daemon=True).start()
+        self.backends.append(upstream)
+        return upstream
+
+    def socks5_route(self, upstream, user, password, exit_id='us-tx-houston-01', exit_ip='8.8.4.4'):
+        return ActiveRoute('US', '', exit_ip, '127.0.0.1', upstream.server_address[1], 41000, 41001,
+                           exit_id=exit_id, kind='socks5', socks_user=user, socks_pass=password)
+
+    @staticmethod
+    def sing_box_handshake(connection):
+        """What sing-box's credential-less SOCKS5 outbound sends first."""
+        connection.sendall(b'\x05\x01\x00')
+        return connection.recv(2)
+
+    def test_socks5_exit_is_served_on_a_private_port_and_the_router_authenticates_upstream(self):
+        upstream = self.socks5_upstream(b'a', 'proxy-user', 'sekret-pass')
+        slot = self.router.publish({'us-tx-houston-01': self.socks5_route(upstream, 'proxy-user', 'sekret-pass')})[0]
+        with socket.create_connection((slot.socks_host, slot.socks_port), timeout=2) as connection:
+            self.assertEqual(self.sing_box_handshake(connection), b'\x05\x00')
+            connection.sendall(b'CONNECT-request')
+            self.assertEqual(connection.recv(100), b'aCONNECT-request')
+        self.assertEqual(upstream.credentials, [('proxy-user', 'sekret-pass')])
+        self.assertEqual(upstream.greetings, [(5, b'\x02')], 'upstream must see only the router\'s own greeting')
+        self.assertNotIn('sekret-pass', self.path.read_text())
+        self.assertTrue(slot.tcp_only, 'static SOCKS5 proxies rarely relay UDP; keep the outbound TCP-only')
+
+    def test_swapping_a_socks5_exit_changes_nothing_sing_box_sees_and_only_redirects_new_streams(self):
+        first = self.socks5_upstream(b'a', 'user-a', 'pass-a')
+        second = self.socks5_upstream(b'b', 'user-b', 'pass-b')
+        before = self.router.publish({'us-tx-houston-01': self.socks5_route(first, 'user-a', 'pass-a')})
+        clients = [Client('alice@example.com', '11111111-1111-4111-8111-111111111111', 'p' * 16)]
+        # Production binds the Docker bridge's private address; build_config rejects loopback.
+        config = lambda exits: build_config([replace(e, socks_host='172.18.0.1') for e in exits],
+                                            clients, '/cert.pem', '/key.pem')
+        with socket.create_connection((before[0].socks_host, before[0].socks_port), timeout=2) as existing:
+            self.sing_box_handshake(existing)
+            existing.sendall(b'one')
+            self.assertEqual(existing.recv(100), b'aone')
+            after = self.router.publish({'us-tx-houston-01': self.socks5_route(second, 'user-b', 'pass-b',
+                                                                                 exit_ip='1.1.1.1')})
+            self.assertEqual(existing.recv(100), b'', 'in-flight streams of the swapped exit are closed')
+        self.assertEqual(after, before, 'the exit list sing-box is built from must not change on a swap')
+        self.assertEqual(config(after), config(before), 'sing-box needs no rebuild or reload for a swap')
+        with socket.create_connection((after[0].socks_host, after[0].socks_port), timeout=2) as connection:
+            self.sing_box_handshake(connection)
+            connection.sendall(b'two')
+            self.assertEqual(connection.recv(100), b'btwo')
+        self.assertEqual(second.credentials, [('user-b', 'pass-b')])
+
+    def test_socks5_upstream_rejecting_credentials_closes_the_client_without_leaking_them(self):
+        upstream = self.socks5_upstream(b'a', 'right', 'right-pass')
+        slot = self.router.publish({'us-tx-houston-01': self.socks5_route(upstream, 'wrong', 'wrong-pass')})[0]
+        with self.assertLogs(level='WARNING') as logs:
+            with socket.create_connection((slot.socks_host, slot.socks_port), timeout=2) as connection:
+                connection.sendall(b'\x05\x01\x00')
+                self.assertEqual(connection.recv(100), b'')
+        self.assertNotIn('wrong-pass', '\n'.join(logs.output))
 
     def test_replacement_retains_endpoint_and_closes_old_streams_without_restarting_clients(self):
         first = ActiveRoute('JP', '8.8.8.8', '8.8.4.4', '127.0.0.1', self.backend(b'a'), 20000, 20001)

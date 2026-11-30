@@ -4,6 +4,7 @@ import json
 import os
 import tempfile
 import threading
+import time
 import unittest
 import urllib.request
 from contextlib import ExitStack, contextmanager
@@ -147,6 +148,60 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(self.sources[0], self.sources[1])
         self.assertFalse((self.state / 'access.json').exists())
 
+    def test_pool_change_rebuilds_sing_box_only_when_the_exit_set_changes(self):
+        stop = threading.Event()
+        grown = Country('JP', '172.18.0.1', 31080, 20000, 20001), Country('us-tx-houston-01', '172.18.0.1', 32000, 20002, 20003, 'US', tcp_only=True)
+        failures = []
+
+        def drive():
+            try:
+                self.wait_for(lambda: self.healer_cls.call_args is not None)
+                pool = self.healer_cls.call_args.args[0]
+                self.wait_for(lambda: self.runtime.call_count == 1 and (self.state / 'access.json').exists())
+                pool.on_change()  # a swap: the exit set sing-box serves is identical
+                time.sleep(1.5)
+                if self.runtime.call_count != 1:
+                    failures.append('a swap that leaves the exit set unchanged rebuilt sing-box')
+                self.router.countries.return_value = list(grown)
+                pool.on_change()  # an exit was added: sing-box must be rebuilt
+                self.wait_for(lambda: self.runtime.call_count == 2)
+            except Exception as exc:
+                failures.append(repr(exc))
+            finally:
+                stop.set()
+
+        threading.Thread(target=drive, daemon=True).start()
+        serve(self.args, stop)
+        self.assertEqual(failures, [])
+        self.assertEqual(self.runtime.call_count, 2)
+
+    @staticmethod
+    def wait_for(condition, timeout=10):
+        deadline = time.monotonic() + timeout
+        while not condition():
+            if time.monotonic() > deadline:
+                raise AssertionError('condition not reached in %ss' % timeout)
+            time.sleep(0.05)
+
+    def fake_router_follows_publish(self):
+        """Like the real router: whatever the pool publishes is what countries() serves."""
+        served = {}
+
+        def publish(routes):
+            served.clear()
+            served.update(routes)
+            return countries()
+
+        def countries():
+            return [Country('JP', '172.18.0.1', 31080, 20000, 20001)] + [
+                Country(code, '172.18.0.1', 32000 + index, route.vless_port, route.hy2_port, route.country,
+                        tcp_only=route.kind == 'socks5')
+                for index, (code, route) in enumerate(sorted(served.items()), 1) if route.kind == 'socks5']
+
+        self.router.publish.side_effect = publish
+        self.router.countries.side_effect = countries
+        return served
+
     def test_socks5_exits_activate_alongside_vpngate_with_location_labels(self):
         config_path = self.root / 'socks5-exits.json'
         config_path.write_text(json.dumps([{'id': 'us-wa-tukwila-01', 'country': 'US', 'region': 'Washington',
@@ -158,6 +213,7 @@ class ServiceTests(unittest.TestCase):
                                         '--hostname', 'bridge.test', '--certificate', str(self.root / 'cert.pem'),
                                         '--key', str(self.root / 'key.pem'), '--subscription-port', '0',
                                         '--socks5-exits', str(config_path)])
+        self.fake_router_follows_publish()
         us_measurement = Measurement('US', 'US', '1.0.0.1', False, (100,)*3, 100, 0)
         socks_exit = SocksExit('us-wa-tukwila-01', 'US', 'Washington', 'Tukwila', 'proxy.example.com', 1080,
                                'user', 'pass', '1.0.0.1')

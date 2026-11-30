@@ -123,10 +123,9 @@ class GatewayPool:
     def _commit(self):
         self._snapshot = {exit_id: route for exit_id, (route, _) in self._active.items()}
 
-    def _publish_vpngate(self, proposed):
-        # The router only relays disposable OpenVPN gateways; SOCKS5 exits
-        # reach sing-box directly, so they never enter its manifest.
-        self.publish({exit_id: route for exit_id, route in proposed.items() if route.kind == 'vpngate'})
+    def _publish_routes(self, proposed):
+        # Every exit goes through the router, so replacing a backend never changes sing-box's config.
+        self.publish(dict(proposed))
 
     def replace(self, candidate, blocked, *, expected_absent=False, exit_id=None):
         with self._lock:
@@ -212,7 +211,7 @@ class GatewayPool:
                                         exit_id=exit_id)
                 proposed = self.routes()
                 proposed[exit_id] = route
-                self._publish_vpngate(proposed)
+                self._publish_routes(proposed)
             except BaseException as exc:
                 context.__exit__(type(exc), exc, exc.__traceback__)
                 raise
@@ -233,7 +232,7 @@ class GatewayPool:
                 raise ValueError('exit route changed during health check')
             proposed = self.routes()
             del proposed[exit_id]
-            self._publish_vpngate(proposed)
+            self._publish_routes(proposed)
             del self._active[exit_id]
             self._commit()
             previous[1].__exit__(None, None, None)

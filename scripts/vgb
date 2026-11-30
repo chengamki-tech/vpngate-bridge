@@ -41,9 +41,9 @@ case "${1:-}" in
       python3 - "$STATE/routes.json" <<'PY'
 import json, sys
 countries = json.load(open(sys.argv[1])).get('countries', {})
-print(f'{len(countries)} VPNGate country route(s):')
+print(f'{len(countries)} exit route(s):')
 for code, route in sorted(countries.items()):
-    print(f"  {code}  exit {route.get('exit_ip', '?')}")
+    print(f"  {code}  {route.get('kind', 'vpngate')}  exit {route.get('exit_ip', '?')}")
 PY
     fi
     [ -f "$STATE/access.json" ] && echo "subscriptions: ready (vgb links)" || echo "subscriptions: not ready yet"

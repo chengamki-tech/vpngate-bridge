@@ -18,7 +18,6 @@ import uuid
 from contextlib import ExitStack
 from pathlib import Path
 
-from .bridge import Exit
 from .docker_gateway import DockerGateway, GatewayError, _docker
 from .fetcher import fetch
 from .gateway_api import (DEFAULT_PORT as GATEWAY_API_PORT,
@@ -258,13 +257,7 @@ def serve(args, stop_event):
             current, current_lock = {}, threading.RLock()
 
             def bridge_exits():
-                exits = list(router.countries())
-                for route in pool.routes().values():
-                    if route.kind == 'socks5':
-                        exits.append(Exit(route.exit_id, route.country, route.label, route.socks_host,
-                                          route.socks_port, route.vless_port, route.hy2_port,
-                                          route.socks_user, route.socks_pass))
-                return exits
+                return list(router.countries())
 
             def authorize():
                 if stop_event.is_set():
@@ -354,14 +347,14 @@ def serve(args, stop_event):
                                 if not http_thread.is_alive() or not healer_thread.is_alive():
                                     raise RuntimeError('service worker stopped unexpectedly')
                                 runtime.coordinator.tick()
-                                # Wait for the next tick, but wake promptly
-                                # when the pool changes so the bridge
-                                # rebuilds with the new route set.
+                                # Wake promptly on a pool change, but rebuild only if the
+                                # exit set sing-box serves changed: a swap keeps it identical.
                                 deadline = time.monotonic() + 5
                                 while time.monotonic() < deadline:
                                     if pool_changed.is_set():
                                         pool_changed.clear()
-                                        raise AccessRevoked('gateway pool changed')
+                                        if bridge_exits() != exits:
+                                            raise AccessRevoked('gateway pool changed')
                                     if stop_event.wait(0.5):
                                         break
                     except AccessRevoked as exc:

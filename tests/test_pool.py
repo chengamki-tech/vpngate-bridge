@@ -102,8 +102,11 @@ class PoolTests(unittest.TestCase):
                 self.assertEqual(route2.exit_id, 'us-wa-tukwila-01')
                 self.assertEqual((route2.vless_port, route2.hy2_port), (route.vless_port, route.hy2_port))
                 self.assertEqual(route2.socks_host, 'proxy2.example.com')
-            # The router never sees SOCKS5 routes: publish only ever got {}.
-            self.assertEqual(published, [{}, {}])
+            # The router fronts SOCKS5 exits too, so a swap reaches it as the new proxy on the same ports.
+            self.assertEqual([{k: (r.socks_host, r.vless_port, r.hy2_port) for k, r in routes.items()}
+                              for routes in published],
+                             [{'us-wa-tukwila-01': ('proxy.example.com', 20000, 20001)},
+                              {'us-wa-tukwila-01': ('proxy2.example.com', 20000, 20001)}])
             self.assertEqual(set(pool.routes()), {'us-wa-tukwila-01'})
             self.assertTrue(pool.remove('us-wa-tukwila-01'))
             self.assertEqual(published[-1], {})
