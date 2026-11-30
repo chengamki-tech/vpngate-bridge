@@ -136,13 +136,11 @@ class GatewayManager:
     """Gateway intent and exit state on top of the live GatewayPool."""
 
     def __init__(self, pool, blacklist, *, fetcher=None, socks5_loader=None,
-                 subscription_provider=None, state_path=None, socks5_path=None,
-                 socks5_countries=None):
+                 subscription_provider=None, state_path=None, socks5_path=None):
         self.pool, self.blacklist = pool, blacklist
         self.fetcher = fetch if fetcher is None else fetcher
         self.socks5_loader = socks5_loader
         self.socks5_path = None if socks5_path is None else Path(socks5_path)
-        self.socks5_countries = socks5_countries
         self._socks5_file_lock = threading.Lock()
         self.subscription_provider = subscription_provider
         # exit id -> (host, port) of the host-local relay the panel's Xray can dial.
@@ -699,8 +697,6 @@ class GatewayManager:
         country = country.strip().upper() if isinstance(country, str) else ''
         if not _COUNTRY.fullmatch(country):
             raise ValueError('invalid_country')
-        if self.socks5_countries is not None and country not in self.socks5_countries:
-            raise ValueError('country_not_enabled')
         region = str(item.get('region') or '').strip().upper()
         if region and not re.fullmatch(r'[A-Z0-9]{1,8}', region):
             raise ValueError('invalid_region')

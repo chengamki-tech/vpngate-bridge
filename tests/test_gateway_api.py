@@ -570,7 +570,7 @@ class Socks5PoolApiTests(unittest.TestCase):
         self.manager = GatewayManager(
             self.pool, Blacklist(directory / 'blacklist.sqlite'),
             fetcher=lambda: {}, socks5_loader=lambda: load_exits(self.path),
-            socks5_path=self.path, socks5_countries={'US'})
+            socks5_path=self.path)
         self.token = load_or_create_token(directory / 'gateway-api.token')
         self.server = None
 
@@ -589,15 +589,16 @@ class Socks5PoolApiTests(unittest.TestCase):
              'region': 'CA', 'city': 'san-diego'},
         ]})
         self.assertEqual(status, 200, body)
-        self.assertEqual(body['added'], ['us-ca-san-diego-01', 'us-ca-san-diego-02'])
+        # Any country joins the pool: a JP gateway made in the panel draws from it.
+        self.assertEqual(body['added'], ['us-ca-san-diego-01', 'jp-01', 'us-ca-san-diego-02'])
         self.assertEqual(body['rejected'], [
             {'index': 1, 'error': 'invalid_proxy_url'},
-            {'index': 2, 'error': 'country_not_enabled'},
             {'index': 3, 'error': 'duplicate_endpoint'}])
         self.assertEqual(stat.S_IMODE(os.stat(self.path).st_mode), 0o600)
         saved = load_exits(self.path)
         self.assertEqual([(e.exit_id, e.proxy_port, e.region, e.city) for e in saved],
                          [('us-ca-san-diego-01', 7159, 'CA', 'san-diego'),
+                          ('jp-01', 7161, '', ''),
                           ('us-ca-san-diego-02', 7162, 'CA', 'san-diego')])
         status, listed = self.request(base, '/socks5-exits')
         self.assertEqual(status, 200)

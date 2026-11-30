@@ -202,17 +202,13 @@ def serve(args, stop_event):
             blacklist=blacklist, stop_event=stop_event)
         if stop_event.is_set():
             return
-        # Static SOCKS5 exits are re-read from their config file on every
-        # healer replacement, so a config edit takes effect without a restart.
-        allowed_countries = {code.strip().upper() for code in args.countries.split(',') if code.strip()} if args.countries else None
-
+        # The pool holds every country and is re-read on each use, so a config edit
+        # needs no restart; --countries only picks what starts automatically.
         def load_socks5_exits():
-            exits = load_exits(args.socks5_exits)
-            if allowed_countries is not None:
-                exits = [exit for exit in exits if exit.country in allowed_countries]
-            return exits
+            return load_exits(args.socks5_exits)
 
-        socks5_exits = [exit for exit in load_socks5_exits() if exit.country not in intents] \
+        socks5_exits = [exit for exit in load_socks5_exits() if exit.country not in intents
+                        and (not flag_countries or exit.country in flag_countries)] \
             if args.socks5_exits is not None else []
         socks5_ranked = scan_socks5(socks5_exits, os.environ.get('IPAPI_IS_KEY'), blacklist.active(time.time()),
                                     blacklist=blacklist, stop_event=stop_event) if socks5_exits else []
@@ -228,8 +224,7 @@ def serve(args, stop_event):
             resources.callback(pool.close)
             manager = GatewayManager(pool, blacklist, fetcher=fetch,
                                      socks5_loader=load_socks5_exits if args.socks5_exits is not None else None,
-                                     state_path=intent_path, socks5_path=args.socks5_exits,
-                                     socks5_countries=allowed_countries)
+                                     state_path=intent_path, socks5_path=args.socks5_exits)
             manager.restore(intents, stop_event=stop_event)
             # Both sources compete on the same score; the best exits win
             # regardless of kind, up to the total and per-country caps.

@@ -280,6 +280,36 @@ class ServiceTests(unittest.TestCase):
             serve(self.args, stop)
         self.assertIn('US-WA-Tukwila-01-VLESS', content[0])
 
+    def test_countries_flag_limits_startup_but_the_pool_keeps_every_country(self):
+        # --countries picks what starts automatically; a JP gateway created later in
+        # the panel (and the healer) must still find JP exits in the pool.
+        config_path = self.root / 'socks5-exits.json'
+        config_path.write_text(json.dumps([
+            {'id': 'us-wa-tukwila-01', 'country': 'US', 'proxy_url': 'socks5h://a:x@proxy.example.com:1080',
+             'hint_exit_ip': '1.0.0.1'},
+            {'id': 'jp-01', 'country': 'JP', 'proxy_url': 'socks5h://b:x@proxy.example.com:1081'}]))
+        os.chmod(config_path, 0o600)
+        self.args = parser().parse_args(['--state-dir', str(self.state), '--network', 'vgb-private',
+                                        '--hostname', 'bridge.test', '--certificate', str(self.root / 'cert.pem'),
+                                        '--key', str(self.root / 'key.pem'), '--subscription-port', '0',
+                                        '--countries', 'US', '--socks5-exits', str(config_path)])
+        self.fake_router_follows_publish()
+        us_measurement = Measurement('US', 'US', '1.0.0.1', False, (100,)*3, 100, 0)
+        scanned = []
+
+        def scan_socks5(exits, *args, **kwargs):
+            scanned.append([exit.exit_id for exit in exits])
+            return [(exit, us_measurement) for exit in exits if exit.country == 'US']
+
+        stop = threading.Event()
+        self.controller.tick.side_effect = lambda: (stop.set() if (self.state / 'access.json').exists() else None) or [self.client]
+        with patch('vpngate_bridge.service.scan_socks5', side_effect=scan_socks5), \
+                patch('vpngate_bridge.pool.probe', side_effect=[self.measurement, us_measurement]):
+            serve(self.args, stop)
+        self.assertEqual(scanned, [['us-wa-tukwila-01']])
+        loader = self.healer_cls.call_args.kwargs['socks5_loader']
+        self.assertEqual(sorted(exit.exit_id for exit in loader()), ['jp-01', 'us-wa-tukwila-01'])
+
     def test_negative_exit_limits_are_rejected_before_startup(self):
         for flag in ('--max-exits', '--max-exits-per-country', '--max-countries'):
             args = parser().parse_args(['--state-dir', str(self.state), '--network', 'vgb-private',
