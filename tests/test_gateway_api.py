@@ -1,4 +1,6 @@
 import json
+import os
+import stat
 import tempfile
 import threading
 import time
@@ -14,7 +16,7 @@ from vpngate_bridge.gateway_api import GatewayManager, gateway_api_server, load_
 from vpngate_bridge.pool import GatewayPool
 from vpngate_bridge.ports import PortRegistry
 from vpngate_bridge.selection import Blacklist, Measurement
-from vpngate_bridge.socks5 import SocksExit
+from vpngate_bridge.socks5 import SocksExit, load_exits
 
 
 def measurement(exit_ip, speed=1000000):
@@ -327,6 +329,83 @@ class GatewayApiTests(unittest.TestCase):
         status, _ = self.request(base, '/gateways/US', 'DELETE')
         self.assertEqual(status, 404)
 
+    def _start_slow_jp_scan(self, base):
+        """POST a JP create whose VPNGate scan blocks until released."""
+        started, release = threading.Event(), threading.Event()
+
+        def slow_scan(*args, **kwargs):
+            started.set()
+            release.wait(10)
+            return []
+
+        patcher = patch('vpngate_bridge.gateway_api.scan_ranked', side_effect=slow_scan)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.addCleanup(release.set)
+        self.candidates = [Candidate('8.8.8.8', 'JP', 1, 1, 'x')]
+        self.manager.fetcher = lambda: {'JP': list(self.candidates)}
+        status, _ = self.request(base, '/gateways', 'POST',
+                                 {'country': 'JP', 'sources': 'vpngate', 'count': 1})
+        self.assertEqual(status, 202)
+        self.assertTrue(started.wait(5))
+        return release
+
+    def test_delete_is_not_blocked_by_another_countrys_scan(self):
+        # Regression: a JP create probing for minutes held the lock DELETE needs,
+        # so the panel's 10 s request timed out (Client.Timeout ... DELETE /gateways/TW).
+        base = self.start_server()
+        self._create_one_socks5(base)
+        self._start_slow_jp_scan(base)
+        started = time.monotonic()
+        status, body = self.request(base, '/gateways/US', 'DELETE')
+        self.assertLess(time.monotonic() - started, 3)
+        self.assertEqual((status, body), (200, {'country': 'US', 'removed': ['us-wa-tukwila-01']}))
+
+    def test_swap_is_not_blocked_by_another_countrys_scan(self):
+        base = self.start_server()
+        self._create_one_socks5(base)
+        self._start_slow_jp_scan(base)
+        standby = [(self.exits[2], measurement('1.0.0.2'))]
+        with patch('vpngate_bridge.gateway_api.scan_socks5', return_value=standby), \
+                patch('vpngate_bridge.pool.probe', return_value=measurement('1.0.0.2')):
+            status, body = self.request_job(
+                base, '/gateways/US/exits/us-wa-tukwila-01/swap', 'POST', {},
+                success_status=200, timeout=3)
+        self.assertEqual((status, body['exitIp']), (200, '1.0.0.2'))
+
+    def test_delete_cancels_a_running_create_of_that_country(self):
+        base = self.start_server()
+        started = threading.Event()
+
+        def scan_until_cancelled(*args, stop_event=None, **kwargs):
+            started.set()
+            self.assertIsNotNone(stop_event)
+            stop_event.wait(10)
+            return [(self.exits[0], measurement('8.8.4.4'))]
+
+        with patch('vpngate_bridge.gateway_api.scan_socks5', side_effect=scan_until_cancelled), \
+                patch('vpngate_bridge.pool.probe', return_value=measurement('8.8.4.4')):
+            status, job = self.request(base, '/gateways', 'POST',
+                                       {'country': 'US', 'sources': 'socks5', 'count': 1})
+            self.assertEqual(status, 202)
+            self.assertTrue(started.wait(5))
+            status, body = self.request(base, '/gateways/US', 'DELETE')
+            self.assertEqual((status, body), (200, {'country': 'US', 'removed': []}))
+            deadline = time.monotonic() + 5
+            while self.manager.get_job(job['jobId'])['status'] in ('pending', 'running'):
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(0.05)
+        self.assertEqual(self.manager.get_job(job['jobId'])['error'], 'cancelled')
+        self.assertEqual(self.pool.routes(), {})
+        self.assertEqual(self.manager.list_gateways(), {'gateways': []})
+
+    def test_create_while_the_same_country_is_creating_returns_409(self):
+        base = self.start_server()
+        self._start_slow_jp_scan(base)
+        status, body = self.request(base, '/gateways', 'POST',
+                                    {'country': 'JP', 'sources': 'vpngate', 'count': 1})
+        self.assertEqual((status, body['error']), (409, 'gateway_exists'))
+
     def test_swap_keeps_exit_id_and_ports(self):
         base = self.start_server()
         created = self._create_one_socks5(base)
@@ -442,6 +521,81 @@ class GatewayApiTests(unittest.TestCase):
         self.assertEqual(load_or_create_token(path), first)
         with self.assertRaises(OSError):
             load_or_create_token(path.parent / 'missing-dir' / 'token')
+
+
+class Socks5PoolApiTests(unittest.TestCase):
+    """The panel adds and removes SOCKS5 exits through the API, not by hand-editing the file."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        directory = Path(self.tmp.name)
+        self.path = directory / 'socks5-exits.json'
+        self.path.write_text('[]')
+        os.chmod(self.path, 0o600)
+        ports = PortRegistry(directory / 'ports.sqlite', 20000, 20010, set())
+        self.pool = GatewayPool(FakeGateways(), ports, None, 8, lambda *_: None,
+                                max_exits=10, max_exits_per_country=8)
+        self.manager = GatewayManager(
+            self.pool, Blacklist(directory / 'blacklist.sqlite'),
+            fetcher=lambda: {}, socks5_loader=lambda: load_exits(self.path),
+            socks5_path=self.path, socks5_countries={'US'})
+        self.token = load_or_create_token(directory / 'gateway-api.token')
+        self.server = None
+
+    start_server = GatewayApiTests.start_server
+    request = GatewayApiTests.request
+
+    def test_add_validates_each_line_and_never_returns_credentials(self):
+        base = self.start_server()
+        status, body = self.request(base, '/socks5-exits', 'POST', {'exits': [
+            {'proxyUrl': 'socks5://tok:x@crisp.example.com:7159', 'country': 'us',
+             'region': 'ca', 'city': 'San Diego'},
+            {'proxyUrl': 'http://tok:x@crisp.example.com:7160', 'country': 'US'},
+            {'proxyUrl': 'socks5h://tok2:x@crisp.example.com:7161', 'country': 'JP'},
+            {'proxyUrl': 'socks5h://tok:x@crisp.example.com:7159', 'country': 'US'},
+            {'proxyUrl': 'socks5h://tok3:x@crisp.example.com:7162', 'country': 'US',
+             'region': 'CA', 'city': 'san-diego'},
+        ]})
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body['added'], ['us-ca-san-diego-01', 'us-ca-san-diego-02'])
+        self.assertEqual(body['rejected'], [
+            {'index': 1, 'error': 'invalid_proxy_url'},
+            {'index': 2, 'error': 'country_not_enabled'},
+            {'index': 3, 'error': 'duplicate_endpoint'}])
+        self.assertEqual(stat.S_IMODE(os.stat(self.path).st_mode), 0o600)
+        saved = load_exits(self.path)
+        self.assertEqual([(e.exit_id, e.proxy_port, e.region, e.city) for e in saved],
+                         [('us-ca-san-diego-01', 7159, 'CA', 'san-diego'),
+                          ('us-ca-san-diego-02', 7162, 'CA', 'san-diego')])
+        status, listed = self.request(base, '/socks5-exits')
+        self.assertEqual(status, 200)
+        self.assertNotIn('tok', json.dumps(listed))
+        self.assertEqual(listed['exits'][0], {
+            'id': 'us-ca-san-diego-01', 'country': 'US', 'region': 'CA', 'city': 'san-diego',
+            'host': 'crisp.example.com', 'port': 7159, 'hintExitIp': '', 'inUse': False})
+
+    def test_delete_refuses_an_exit_serving_a_route_and_removes_an_idle_one(self):
+        base = self.start_server()
+        self.request(base, '/socks5-exits', 'POST', {'exits': [
+            {'proxyUrl': 'socks5h://a:x@proxy.example.com:1080', 'country': 'US'},
+            {'proxyUrl': 'socks5h://b:x@proxy.example.com:1081', 'country': 'US'}]})
+        busy = load_exits(self.path)[0]
+        with patch('vpngate_bridge.pool.probe', return_value=measurement('8.8.4.4')):
+            self.pool.replace(busy, [])
+        status, body = self.request(base, '/socks5-exits/us-01', 'DELETE')
+        self.assertEqual((status, body['error']), (409, 'exit_in_use'))
+        status, body = self.request(base, '/socks5-exits/us-02', 'DELETE')
+        self.assertEqual((status, body), (200, {'removed': 'us-02'}))
+        self.assertEqual([e.exit_id for e in load_exits(self.path)], ['us-01'])
+        status, body = self.request(base, '/socks5-exits/us-02', 'DELETE')
+        self.assertEqual(status, 404)
+
+    def test_pool_endpoints_answer_503_without_a_socks5_file(self):
+        self.manager.socks5_path = None
+        base = self.start_server()
+        status, body = self.request(base, '/socks5-exits')
+        self.assertEqual((status, body['error']), (503, 'socks5_unconfigured'))
 
 
 if __name__ == '__main__':

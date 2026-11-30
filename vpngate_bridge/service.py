@@ -218,7 +218,8 @@ def serve(args, stop_event):
             resources.callback(pool.close)
             manager = GatewayManager(pool, blacklist, fetcher=fetch,
                                      socks5_loader=load_socks5_exits if args.socks5_exits is not None else None,
-                                     state_path=intent_path)
+                                     state_path=intent_path, socks5_path=args.socks5_exits,
+                                     socks5_countries=allowed_countries)
             manager.restore(intents, stop_event=stop_event)
             # Both sources compete on the same score; the best exits win
             # regardless of kind, up to the total and per-country caps.
