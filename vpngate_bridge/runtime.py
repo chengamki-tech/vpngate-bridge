@@ -117,6 +117,7 @@ def recover_bridges(panel, ledger, state_dir, proto_path):
         if value['status'] != 'running':
             raise MeterError('bridge started without a verified process incarnation')
         name, run_id, run_dir = value['container'], value['run_id'], value['run_dir']
+        killed = False
         ids = _docker('ps', '-a', '--filter', 'name=^/' + name + '$', '--format', '{{.ID}}')
         if ids:
             matches = ids.splitlines()
@@ -137,13 +138,20 @@ def recover_bridges(panel, ledger, state_dir, proto_path):
                         time.sleep(.2)
                 else:
                     _docker('stop', '--time', '5', name, timeout=10)
-                    stopped = docker_epoch(container, stopped=True)
+                    try:
+                        stopped = docker_epoch(container, stopped=True)
+                    except MeterError:
+                        # Killed (host crash, OOM, SIGKILL): same incarnation, no trustworthy final.
+                        stopped = docker_epoch(container, stopped=True, clean=False)
+                        killed = True
             if stopped != value['incarnation']:
                 raise MeterError('bridge recovery incarnation changed')
         try:
             ledger.closed_totals(run_id)
         except MeterError:
             try:
+                if killed:
+                    raise MeterError('bridge was killed before writing a trusted final snapshot')
                 counters = read_final(run_dir / 'final' / 'counters.json', run_id, value['identities'])
             except MeterError as exc:
                 logging.warning(

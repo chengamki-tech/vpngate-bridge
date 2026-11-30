@@ -80,6 +80,35 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(epoch.call_args_list[0].args[0], 'e' * 64)
         self.assertFalse(self.manifest.exists())
 
+    def test_hard_killed_bridge_reconciles_at_last_sample_instead_of_stopping_the_service(self):
+        # Regression (live-install hard-crash): a SIGKILLed sing-box (exit 137) made the
+        # incarnation check raise, so the service stopped instead of recovering.
+        container_id = 'f' * 64
+        started = '2026-11-30T12:02:30.123456789Z'
+        killed = {'Running': False, 'Paused': False, 'Restarting': False, 'Pid': 0, 'StartedAt': started,
+                  'OOMKilled': False, 'Dead': False, 'ExitCode': 137}
+        value = json.loads(self.manifest.read_text())
+        value['incarnation'] = str(uuid.uuid5(uuid.NAMESPACE_URL, 'docker:' + container_id + ':' + started))
+        self.manifest.write_text(json.dumps(value))
+
+        def docker(*args, **kwargs):
+            return {'ps': 'f' * 12, 'inspect': container_id}.get(args[0], '')
+
+        inspect = Mock(return_value=Mock(stdout=json.dumps(killed)))
+        clock = iter(range(0, 10_000, 5))
+        with patch('vpngate_bridge.runtime._docker', side_effect=docker), \
+                patch('vpngate_bridge.process.subprocess.run', inspect), \
+                patch('vpngate_bridge.runtime.time.monotonic', side_effect=lambda: next(clock)), \
+                patch('vpngate_bridge.runtime.time.sleep'), \
+                patch('vpngate_bridge.runtime._remove_owned') as remove, \
+                patch('vpngate_bridge.runtime.sync_final_usage'), \
+                self.assertLogs(level='WARNING'):
+            recover_bridges(self.panel, self.ledger, self.root, self.proto)
+        # The snapshot of a killed bridge is not trusted: the epoch closes at its last sample.
+        self.assertEqual(self.ledger.closed_totals(RUN), {'alice': (10, 20)})
+        remove.assert_called_once_with(CONTAINER, 'org.vpngate-bridge.bridge')
+        self.assertFalse(self.manifest.exists())
+
     def test_preflight_manifest_without_incarnation_never_claims_a_final_count(self):
         value = json.loads(self.manifest.read_text())
         value['status'] = 'preflight'
