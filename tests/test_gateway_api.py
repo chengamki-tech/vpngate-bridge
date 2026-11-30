@@ -1,6 +1,7 @@
 import json
 import tempfile
 import threading
+import time
 import unittest
 import urllib.error
 import urllib.request
@@ -90,6 +91,26 @@ class GatewayApiTests(unittest.TestCase):
         except urllib.error.HTTPError as exc:
             return exc.code, json.loads(exc.read())
 
+    def request_job(self, base, path, method='POST', body=None, success_status=201, timeout=10):
+        """Follow a slow mutation: POST returns 202 with a job; poll until
+        it finishes, then report the outcome as the old synchronous reply
+        would have (success_status + result, or the failure status + error)."""
+        status, payload = self.request(base, path, method, body)
+        self.assertEqual(status, 202, payload)
+        job_id = payload['jobId']
+        self.assertIn(payload['status'], ('pending', 'running'))
+        deadline = time.monotonic() + timeout
+        while True:
+            status, job = self.request(base, '/jobs/' + job_id)
+            self.assertEqual(status, 200, job)
+            if job['status'] == 'done':
+                return success_status, job['result']
+            if job['status'] == 'failed':
+                return job.get('statusCode') or 409, {'error': job['error']}
+            if time.monotonic() > deadline:
+                self.fail('job %s still %s after %ss' % (job_id, job['status'], timeout))
+            time.sleep(0.05)
+
     def test_health_needs_no_auth_but_gateways_require_a_valid_token(self):
         base = self.start_server()
         status, body = self.request(base, '/health', token=False)
@@ -109,8 +130,8 @@ class GatewayApiTests(unittest.TestCase):
         base = self.start_server()
         with patch('vpngate_bridge.gateway_api.scan_ranked', return_value=[]), \
                 patch('vpngate_bridge.gateway_api.scan_socks5', return_value=[]):
-            status, body = self.request(base, '/gateways', 'POST',
-                                        {'country': 'US', 'sources': 'both', 'count': 4})
+            status, body = self.request_job(base, '/gateways', 'POST',
+                                            {'country': 'US', 'sources': 'both', 'count': 4})
         self.assertEqual(status, 409)
         self.assertEqual(body['error'], 'no_qualified_exit')
         self.assertEqual(self.pool.routes(), {})
@@ -124,8 +145,8 @@ class GatewayApiTests(unittest.TestCase):
                 patch('vpngate_bridge.gateway_api.scan_socks5', return_value=ranked), \
                 patch('vpngate_bridge.pool.probe',
                       side_effect=[measurement('8.8.4.4'), measurement('1.0.0.1')]):
-            status, body = self.request(base, '/gateways', 'POST',
-                                        {'country': 'US', 'sources': 'socks5', 'count': 2})
+            status, body = self.request_job(base, '/gateways', 'POST',
+                                            {'country': 'US', 'sources': 'socks5', 'count': 2})
         self.assertEqual(status, 201)
         self.assertEqual(body['country'], 'US')
         self.assertEqual([exit['exitId'] for exit in body['exits']],
@@ -138,6 +159,22 @@ class GatewayApiTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(len(body['exits']), 2)
 
+    def test_speed_bps_is_serialized_as_a_whole_number(self):
+        # Regression: the probe's raw speed is a float (e.g. 2450976.0);
+        # the panel decodes speedBps into an int64, so a fractional value
+        # broke its sync decode and left the gateway stuck at "creating".
+        base = self.start_server()
+        ranked = [(self.exits[0], measurement('8.8.4.4', speed=2450976.7))]
+        with patch('vpngate_bridge.gateway_api.scan_ranked', return_value=[]), \
+                patch('vpngate_bridge.gateway_api.scan_socks5', return_value=ranked), \
+                patch('vpngate_bridge.pool.probe', return_value=ranked[0][1]):
+            status, body = self.request_job(base, '/gateways', 'POST',
+                                            {'country': 'US', 'sources': 'socks5', 'count': 1})
+        self.assertEqual(status, 201)
+        exit = body['exits'][0]
+        self.assertEqual(exit['speedBps'], 2450977)
+        self.assertIsInstance(exit['speedBps'], int)
+
     def test_create_activates_a_vpngate_candidate(self):
         base = self.start_server()
         ranked = [(self.candidates[0], Measurement('US', 'US', '8.8.4.4', False,
@@ -145,8 +182,8 @@ class GatewayApiTests(unittest.TestCase):
         with patch('vpngate_bridge.gateway_api.scan_ranked', return_value=ranked), \
                 patch('vpngate_bridge.gateway_api.scan_socks5', return_value=[]), \
                 patch('vpngate_bridge.pool.probe', return_value=ranked[0][1]):
-            status, body = self.request(base, '/gateways', 'POST',
-                                        {'country': 'US', 'sources': 'vpngate', 'count': 1})
+            status, body = self.request_job(base, '/gateways', 'POST',
+                                            {'country': 'US', 'sources': 'vpngate', 'count': 1})
         self.assertEqual(status, 201)
         self.assertEqual(body['exits'][0]['exitId'], 'US')
         self.assertEqual(body['exits'][0]['kind'], 'vpngate')
@@ -161,8 +198,8 @@ class GatewayApiTests(unittest.TestCase):
         with patch('vpngate_bridge.gateway_api.scan_ranked', return_value=ranked), \
                 patch('vpngate_bridge.gateway_api.scan_socks5', return_value=[]), \
                 patch('vpngate_bridge.pool.probe', side_effect=[ranked[0][1], ranked[1][1]]):
-            status, body = self.request(base, '/gateways', 'POST',
-                                        {'country': 'US', 'sources': 'vpngate', 'count': 3})
+            status, body = self.request_job(base, '/gateways', 'POST',
+                                            {'country': 'US', 'sources': 'vpngate', 'count': 3})
         self.assertEqual(status, 201)
         self.assertEqual([exit['exitId'] for exit in body['exits']], ['US', 'us-vg-02'])
         self.assertEqual(self.pool.routes()['US'].server_ip, '8.8.8.8')
@@ -176,7 +213,7 @@ class GatewayApiTests(unittest.TestCase):
         with patch('vpngate_bridge.gateway_api.scan_ranked', return_value=[]), \
                 patch('vpngate_bridge.gateway_api.scan_socks5', return_value=ranked), \
                 patch('vpngate_bridge.pool.probe', return_value=measurement('8.8.4.4')):
-            status, body = self.request(base, '/gateways', 'POST', {'country': 'US'})
+            status, body = self.request_job(base, '/gateways', 'POST', {'country': 'US'})
         self.assertEqual(status, 201)
         self.assertEqual(body['targetCount'], 2)
 
@@ -202,7 +239,20 @@ class GatewayApiTests(unittest.TestCase):
             finally:
                 release.set()
                 worker.join(10)
-        self.assertEqual(result['create'][0], 409)
+        # The POST answers 202 at once; the scan failure surfaces on the job.
+        self.assertEqual(result['create'][0], 202)
+        job_id = result['create'][1]['jobId']
+        deadline = time.monotonic() + 10
+        while True:
+            status, job = self.request(base, '/jobs/' + job_id)
+            self.assertEqual(status, 200, job)
+            if job['status'] == 'failed':
+                break
+            self.assertNotEqual(job['status'], 'done')
+            if time.monotonic() > deadline:
+                self.fail('job %s still %s after 10s' % (job_id, job['status']))
+            time.sleep(0.05)
+        self.assertEqual((job['statusCode'], job['error']), (409, 'no_qualified_exit'))
 
     def test_create_uses_the_real_socks5_scan_path(self):
         base = self.start_server()
@@ -211,8 +261,8 @@ class GatewayApiTests(unittest.TestCase):
                                 measurement('1.0.0.2')]), \
                 patch('vpngate_bridge.pool.probe',
                       side_effect=[measurement('8.8.4.4'), measurement('1.0.0.1')]):
-            status, body = self.request(base, '/gateways', 'POST',
-                                        {'country': 'US', 'sources': 'socks5', 'count': 2})
+            status, body = self.request_job(base, '/gateways', 'POST',
+                                            {'country': 'US', 'sources': 'socks5', 'count': 2})
         self.assertEqual(status, 201)
         self.assertEqual(len(body['exits']), 2)
 
@@ -223,8 +273,8 @@ class GatewayApiTests(unittest.TestCase):
                    patch('vpngate_bridge.gateway_api.scan_socks5', return_value=ranked),
                    patch('vpngate_bridge.pool.probe', return_value=measurement('8.8.4.4')))
         with patches[0], patches[1], patches[2]:
-            status, _ = self.request(base, '/gateways', 'POST',
-                                     {'country': 'US', 'sources': 'socks5', 'count': 1})
+            status, _ = self.request_job(base, '/gateways', 'POST',
+                                         {'country': 'US', 'sources': 'socks5', 'count': 1})
         self.assertEqual(status, 201)
         status, body = self.request(base, '/gateways', 'POST',
                                     {'country': 'US', 'sources': 'socks5', 'count': 1})
@@ -245,8 +295,8 @@ class GatewayApiTests(unittest.TestCase):
         with patch('vpngate_bridge.gateway_api.scan_ranked', return_value=[]), \
                 patch('vpngate_bridge.gateway_api.scan_socks5', return_value=ranked), \
                 patch('vpngate_bridge.pool.probe', return_value=measurement('8.8.4.4')):
-            status, body = self.request(base, '/gateways', 'POST',
-                                        {'country': 'US', 'sources': 'socks5', 'count': 1})
+            status, body = self.request_job(base, '/gateways', 'POST',
+                                            {'country': 'US', 'sources': 'socks5', 'count': 1})
         self.assertEqual(status, 201)
         return body['exits'][0]
 
@@ -269,8 +319,9 @@ class GatewayApiTests(unittest.TestCase):
         standby = [(self.exits[2], measurement('1.0.0.2'))]
         with patch('vpngate_bridge.gateway_api.scan_socks5', return_value=standby), \
                 patch('vpngate_bridge.pool.probe', return_value=measurement('1.0.0.2')):
-            status, body = self.request(
-                base, '/gateways/US/exits/us-wa-tukwila-01/swap', 'POST', {})
+            status, body = self.request_job(
+                base, '/gateways/US/exits/us-wa-tukwila-01/swap', 'POST', {},
+                success_status=200)
         self.assertEqual(status, 200)
         self.assertEqual(body['exitId'], 'us-wa-tukwila-01')
         self.assertEqual((body['vlessPort'], body['hy2Port']),
@@ -284,8 +335,9 @@ class GatewayApiTests(unittest.TestCase):
         base = self.start_server()
         self._create_one_socks5(base)
         with patch('vpngate_bridge.gateway_api.scan_socks5', return_value=[]):
-            status, body = self.request(
-                base, '/gateways/US/exits/us-wa-tukwila-01/swap', 'POST', {})
+            status, body = self.request_job(
+                base, '/gateways/US/exits/us-wa-tukwila-01/swap', 'POST', {},
+                success_status=200)
         self.assertEqual(status, 409)
         self.assertEqual(body['error'], 'no_standby')
         self.assertEqual(self.pool.routes()['us-wa-tukwila-01'].exit_ip, '8.8.4.4')
@@ -310,8 +362,8 @@ class GatewayApiTests(unittest.TestCase):
         status, body = self.request(base, '/gateways/US')
         self.assertEqual(body['exits'][0]['status'], 'disabled')
         with patch('vpngate_bridge.pool.probe', return_value=measurement('8.8.4.4')):
-            status, body = self.request(base, '/gateways/US/exits/us-wa-tukwila-01/enable',
-                                        'POST', {'enable': True})
+            status, body = self.request_job(base, '/gateways/US/exits/us-wa-tukwila-01/enable',
+                                            'POST', {'enable': True}, success_status=200)
         self.assertEqual(status, 200)
         self.assertEqual(body['status'], 'active')
         self.assertEqual((body['vlessPort'], body['hy2Port']),
@@ -327,6 +379,45 @@ class GatewayApiTests(unittest.TestCase):
         status, body = self.request(base, '/subscription')
         self.assertEqual(status, 503)
         self.assertEqual(body['error'], 'subscription_unavailable')
+
+    def test_create_answers_202_and_the_job_reports_completion(self):
+        base = self.start_server()
+        ranked = [(self.exits[0], measurement('8.8.4.4'))]
+        # The job runs in a background thread, so the scan/probe patches
+        # must stay active until the job finishes, not just until the
+        # POST answers 202.
+        with patch('vpngate_bridge.gateway_api.scan_ranked', return_value=[]), \
+                patch('vpngate_bridge.gateway_api.scan_socks5', return_value=ranked), \
+                patch('vpngate_bridge.pool.probe', return_value=measurement('8.8.4.4')):
+            status, body = self.request(base, '/gateways', 'POST',
+                                        {'country': 'US', 'sources': 'socks5', 'count': 1})
+            self.assertEqual(status, 202)
+            self.assertEqual(body['kind'], 'create')
+            self.assertEqual(body['country'], 'US')
+            self.assertIn(body['status'], ('pending', 'running', 'done'))
+            job_id = body['jobId']
+            deadline = time.monotonic() + 10
+            while True:
+                status, job = self.request(base, '/jobs/' + job_id)
+                self.assertEqual(status, 200, job)
+                if job['status'] == 'done':
+                    break
+                if job['status'] == 'failed':
+                    self.fail('job failed: %s' % job['error'])
+                if time.monotonic() > deadline:
+                    self.fail('job %s still %s after 10s' % (job_id, job['status']))
+                time.sleep(0.05)
+        self.assertEqual(job['result']['country'], 'US')
+        self.assertEqual(len(job['result']['exits']), 1)
+        status, body = self.request(base, '/jobs')
+        self.assertEqual(status, 200)
+        self.assertEqual([item['jobId'] for item in body['jobs']], [job_id])
+
+    def test_unknown_job_returns_404(self):
+        base = self.start_server()
+        status, body = self.request(base, '/jobs/' + '0' * 32)
+        self.assertEqual(status, 404)
+        self.assertEqual(body['error'], 'job_not_found')
 
     def test_token_file_is_created_0600_and_reused(self):
         path = Path(self.tmp.name) / 'fresh.token'

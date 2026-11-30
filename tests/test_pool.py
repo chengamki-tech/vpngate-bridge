@@ -183,3 +183,52 @@ class PoolTests(unittest.TestCase):
         self.assertIn('JP', pool.routes())
         pool.close()
         context.__exit__.assert_called_once()
+
+    def test_change_notification_fires_on_replace_and_remove_but_not_on_failure(self):
+        with tempfile.TemporaryDirectory() as directory:
+            ports = PortRegistry(Path(directory) / 'ports.sqlite', 20000, 20010, set())
+            pool = GatewayPool(None, ports, None, 2, lambda _: None,
+                               max_exits=2, max_exits_per_country=2)
+            calls = []
+            pool.on_change = lambda: calls.append(1)
+            first = socks_exit()
+            result = Measurement('US', 'US', '8.8.4.4', False, (100,) * 3, 1, 0)
+            with patch('vpngate_bridge.pool.probe', return_value=result):
+                pool.replace(first, ())
+            self.assertEqual(calls, [1])
+            # A failed replacement changes nothing, so it must not notify.
+            with patch('vpngate_bridge.pool.probe',
+                       side_effect=ValueError('not eligible')):
+                with self.assertRaises(ValueError):
+                    pool.replace(socks_exit('us-wa-tukwila-02', 'proxy2.example.com', '1.0.0.1'), ())
+            self.assertEqual(calls, [1])
+            self.assertTrue(pool.remove('us-wa-tukwila-01'))
+            self.assertEqual(calls, [1, 1])
+            # Removing an unknown exit changes nothing.
+            self.assertFalse(pool.remove('us-wa-tukwila-01'))
+            self.assertEqual(calls, [1, 1])
+
+    def test_batch_changes_coalesces_notifications_into_one(self):
+        with tempfile.TemporaryDirectory() as directory:
+            ports = PortRegistry(Path(directory) / 'ports.sqlite', 20000, 20010, set())
+            pool = GatewayPool(None, ports, None, 2, lambda _: None,
+                               max_exits=2, max_exits_per_country=2)
+            calls = []
+            pool.on_change = lambda: calls.append(1)
+            first = socks_exit()
+            second = socks_exit('us-or-portland-01', 'proxy2.example.com', '1.0.0.1')
+            results = [Measurement('US', 'US', '8.8.4.4', False, (100,) * 3, 1, 0),
+                       Measurement('US', 'US', '1.0.0.1', False, (100,) * 3, 1, 0)]
+            with patch('vpngate_bridge.pool.probe', side_effect=results):
+                with pool.batch_changes():
+                    pool.replace(first, ())
+                    pool.replace(second, ())
+                    self.assertEqual(calls, [])
+                self.assertEqual(calls, [1])
+            # A batch with no change notifies nothing.
+            with pool.batch_changes():
+                pass
+            self.assertEqual(calls, [1])
+            # close() is a shutdown, not a route change: no notification.
+            pool.close()
+            self.assertEqual(calls, [1])

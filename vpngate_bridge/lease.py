@@ -43,15 +43,21 @@ def valid(path, run_id):
         return False
 
 
-def supervise(path, run_id, command):
+def supervise(path, run_id, command, *, stop_event=None):
     if not valid(path, run_id):
         raise RuntimeError('valid bridge lease required before process start')
     process = subprocess.Popen(command, start_new_session=True)
     try:
         while process.poll() is None:
+            if stop_event is not None and stop_event.is_set():
+                return 143
             if not valid(path, run_id):
                 return 1
-            time.sleep(.1)
+            if stop_event is not None:
+                if stop_event.wait(.1):
+                    return 143
+            else:
+                time.sleep(.1)
         return process.returncode
     finally:
         # Kill the process group so descendants cannot retain proxy listeners.
@@ -60,7 +66,7 @@ def supervise(path, run_id, command):
         except ProcessLookupError:
             pass
         try:
-            process.wait(timeout=2)
+            process.wait(timeout=3)
         except subprocess.TimeoutExpired:
             pass
         try:

@@ -249,6 +249,12 @@ def serve(args, stop_event):
                 return
             if not pool.routes():
                 raise NoQualifiedExit('no exit passed activation checks')
+            # Pool changes (gateway API, healer) rebuild the bridge, so the
+            # data plane follows the pool instead of the last startup scan.
+            # Set after the initial activation, so startup replaces do not
+            # fire a spurious rebuild.
+            pool_changed = threading.Event()
+            pool.on_change = pool_changed.set
             current, current_lock = {}, threading.RLock()
 
             def bridge_exits():
@@ -311,7 +317,21 @@ def serve(args, stop_event):
                 healer_thread.start()
                 while not stop_event.is_set():
                     try:
-                        with open_bridge(panel, ledger, source, bridge_exits(), secret,
+                        exits = bridge_exits()
+                        if not exits:
+                            # No gateway at all: opening a bridge with no
+                            # exits is an error, so stay up (the management
+                            # API and healer keep running) until a gateway
+                            # is created. The event is cleared only after
+                            # re-checking, so a change is never lost.
+                            logging.info('no exits; waiting for a gateway to be created')
+                            for _ in range(5):
+                                if stop_event.is_set() or pool_changed.is_set():
+                                    break
+                                stop_event.wait(1)
+                            pool_changed.clear()
+                            continue
+                        with open_bridge(panel, ledger, source, exits, secret,
                                          args.certificate, args.key, args.state_dir, proto,
                                          image=args.bridge_image, listen=str(args.listen),
                                          stats_port=args.stats_port, stop_event=stop_event) as runtime:
@@ -334,12 +354,30 @@ def serve(args, stop_event):
                                 if not http_thread.is_alive() or not healer_thread.is_alive():
                                     raise RuntimeError('service worker stopped unexpectedly')
                                 runtime.coordinator.tick()
-                                stop_event.wait(max(0, 5 - (time.monotonic() - started)))
+                                # Wait for the next tick, but wake promptly
+                                # when the pool changes so the bridge
+                                # rebuilds with the new route set.
+                                deadline = time.monotonic() + 5
+                                while time.monotonic() < deadline:
+                                    if pool_changed.is_set():
+                                        pool_changed.clear()
+                                        raise AccessRevoked('gateway pool changed')
+                                    if stop_event.wait(0.5):
+                                        break
                     except AccessRevoked as exc:
                         with current_lock:
                             current.clear()
                         access_path.unlink(missing_ok=True)
                         logging.info('bridge roster changed; reconciled configuration will retry: %s', exc)
+                        stop_event.wait(1)
+                    except ValueError:
+                        # The pool emptied between the check and the bridge
+                        # start (a gateway was deleted); wait for a gateway
+                        # instead of stopping the service. Any other
+                        # ValueError (e.g. no authorised clients) is fatal.
+                        if bridge_exits():
+                            raise
+                        logging.info('pool emptied while starting the bridge; waiting for a gateway')
                         stop_event.wait(1)
             finally:
                 stop_event.set()

@@ -1,6 +1,8 @@
 """Stage and revalidate private gateways before changing active routes."""
 import ipaddress
+import logging
 import threading
+from contextlib import contextmanager
 from dataclasses import dataclass
 
 from .docker_gateway import DirectGateway
@@ -58,6 +60,53 @@ class GatewayPool:
         self._closed = False
         self._close_error = None
         self._lock = threading.RLock()
+        # on_change is called after every committed route change (replace /
+        # remove) so the serve loop can rebuild the bridge and the data
+        # plane follows the pool. It must be non-blocking and must never
+        # call back into the pool (the serve loop sets a threading.Event).
+        # While a batch_changes() block is open the notification is deferred
+        # to the end of the batch: one rebuild per logical operation.
+        self.on_change = None
+        self._notify_suspended = 0
+        self._notify_dirty = False
+
+    @contextmanager
+    def batch_changes(self):
+        """Coalesce route-change notifications into one rebuild.
+
+        A gateway create activates several exits in a row; without batching
+        the serve loop would rebuild the bridge once per exit. Single
+        replacements (healer, swap) do not use this, so each of their
+        changes rebuilds once.
+        """
+        with self._lock:
+            self._notify_suspended += 1
+        try:
+            yield
+        finally:
+            fire = False
+            with self._lock:
+                self._notify_suspended -= 1
+                if self._notify_suspended == 0 and self._notify_dirty:
+                    self._notify_dirty = False
+                    fire = True
+            if fire:
+                self._fire_change()
+
+    def _fire_change(self):
+        callback = self.on_change
+        if callback is not None:
+            try:
+                callback()
+            except Exception:
+                logging.exception('pool change notification failed')
+
+    def _changed(self):
+        """Record a committed route change; notify unless batched."""
+        if self._notify_suspended:
+            self._notify_dirty = True
+            return
+        self._fire_change()
 
     @property
     def _active(self):
@@ -172,6 +221,7 @@ class GatewayPool:
             self._commit()
             if previous:
                 previous[1].__exit__(None, None, None)
+            self._changed()
             return route
 
     def remove(self, exit_id, *, expected=None):
@@ -187,6 +237,7 @@ class GatewayPool:
             del self._active[exit_id]
             self._commit()
             previous[1].__exit__(None, None, None)
+            self._changed()
             return True
 
     def close(self):

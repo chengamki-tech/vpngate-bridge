@@ -21,6 +21,7 @@ import stat
 import tempfile
 import threading
 import time
+import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
@@ -122,6 +123,15 @@ def _latency_ms(measurement):
     return round(sum(measurement.latencies_ms) / len(measurement.latencies_ms), 1)
 
 
+def _speed_bps(measurement):
+    # The panel decodes speedBps into an int64; a fractional value (the
+    # probe's raw float, e.g. 2450976.0) breaks its sync decode, so the
+    # bridge must emit a whole number of bytes per second.
+    if measurement is None or measurement.speed_bps is None:
+        return None
+    return int(round(measurement.speed_bps))
+
+
 class GatewayManager:
     """Gateway intent and exit state on top of the live GatewayPool."""
 
@@ -139,6 +149,13 @@ class GatewayManager:
         self._intents = {}
         self._measurements = {}
         self._disabled = {}
+        # Background jobs for the slow mutations (create / swap / enable):
+        # probing takes minutes, far longer than any HTTP client or the
+        # panel is willing to wait on one request, so the API answers 202
+        # at once and the caller polls GET /jobs/{id}. The job thread runs
+        # the same synchronous method the direct call used to run.
+        self._jobs = {}
+        self._jobs_lock = threading.Lock()
         self.state_path = None if state_path is None else Path(state_path)
 
     @staticmethod
@@ -213,7 +230,7 @@ class GatewayManager:
             'hy2Port': route.hy2_port,
             'status': status,
             'latencyMs': _latency_ms(measurement),
-            'speedBps': measurement.speed_bps if measurement is not None else None,
+            'speedBps': _speed_bps(measurement),
             'hosting': measurement.hosting if measurement is not None else None,
         }
 
@@ -334,6 +351,96 @@ class GatewayManager:
         limit = self.pool.max_exits_per_country
         return min(DEFAULT_EXITS_PER_COUNTRY, limit) if limit else DEFAULT_EXITS_PER_COUNTRY
 
+    # -- background jobs (slow mutations answer 202, then poll) ---------
+
+    def _prune_jobs_locked(self, max_age=3600):
+        now = time.time()
+        stale = [job_id for job_id, job in self._jobs.items()
+                 if now - job['createdAt'] > max_age]
+        for job_id in stale:
+            del self._jobs[job_id]
+
+    def submit_job(self, kind, country, exit_id, work):
+        """Run a slow mutation in the background; returns the job record.
+
+        `work` is a zero-argument callable returning the result payload (or
+        raising ApiError). Jobs serialise on the manager lock through the
+        synchronous method they run, so at most one mutation probes at a
+        time; GETs are never blocked. The caller polls get_job(job_id).
+        """
+        job_id = uuid.uuid4().hex
+        job = {'jobId': job_id, 'kind': kind, 'country': country,
+               'exitId': exit_id, 'status': 'pending', 'result': None,
+               'error': None, 'statusCode': None, 'createdAt': time.time()}
+        with self._jobs_lock:
+            self._prune_jobs_locked()
+            self._jobs[job_id] = job
+
+        def run():
+            with self._jobs_lock:
+                job['status'] = 'running'
+            try:
+                result = work()
+            except ApiError as exc:
+                logging.warning('gateway job %s failed: %s', job_id, exc.error)
+                with self._jobs_lock:
+                    job['status'] = 'failed'
+                    job['error'] = exc.error
+                    job['statusCode'] = exc.status
+            except Exception:
+                logging.exception('gateway job %s failed', job_id)
+                with self._jobs_lock:
+                    job['status'] = 'failed'
+                    job['error'] = 'internal_error'
+                    job['statusCode'] = 500
+            else:
+                with self._jobs_lock:
+                    job['status'] = 'done'
+                    job['result'] = result
+
+        thread = threading.Thread(target=run, daemon=True,
+                                  name='gateway-job-' + job_id[:8])
+        thread.start()
+        return self._job_json(job)
+
+    @staticmethod
+    def _job_json(job):
+        return {'jobId': job['jobId'], 'kind': job['kind'],
+                'country': job['country'], 'exitId': job['exitId'],
+                'status': job['status'], 'result': job['result'],
+                'error': job['error'], 'statusCode': job['statusCode']}
+
+    def get_job(self, job_id):
+        with self._jobs_lock:
+            job = self._jobs.get(job_id)
+            if job is None:
+                raise ApiError(404, 'job_not_found', {'jobId': job_id})
+            return self._job_json(job)
+
+    def list_jobs(self):
+        with self._jobs_lock:
+            return {'jobs': [self._job_json(job)
+                             for job in sorted(self._jobs.values(),
+                                               key=lambda item: item['createdAt'])]}
+
+    def has_gateway(self, country):
+        """Fast pre-check for POST /gateways: does the country already exist?"""
+        with self._state:
+            if country in self._intents:
+                return True
+            if any(record['country'] == country for record in self._disabled.values()):
+                return True
+            return any(route.country == country for route in self.pool.routes().values())
+
+    def has_exit(self, country, exit_id):
+        """Fast pre-check for swap/enable: is the exit known for this country?"""
+        with self._state:
+            route = self.pool.routes().get(exit_id)
+            if route is not None and route.country == country:
+                return True
+            record = self._disabled.get(exit_id)
+            return record is not None and record['country'] == country
+
     # -- endpoints ------------------------------------------------------
 
     def list_gateways(self):
@@ -352,7 +459,9 @@ class GatewayManager:
         country = _normalize_country(country)
         sources = _normalize_sources(sources)
         count = _normalize_count(count, self.pool.max_exits_per_country)
-        with self._lock:
+        # Batch the pool notifications: activating several exits is one
+        # logical change, so the serve loop rebuilds the bridge once.
+        with self.pool.batch_changes(), self._lock:
             if self._country_routes(country) or country in self._intents:
                 raise ApiError(409, 'gateway_exists', {'country': country})
             blocked = self.blacklist.active(time.time())
@@ -394,7 +503,7 @@ class GatewayManager:
 
     def delete_gateway(self, country):
         country = _normalize_country(country)
-        with self._lock:
+        with self.pool.batch_changes(), self._lock:
             routes = self._country_routes(country)
             disabled = [exit_id for exit_id, record in self._disabled.items()
                         if record['country'] == country]
@@ -416,7 +525,7 @@ class GatewayManager:
 
     def swap_exit(self, country, exit_id):
         country = _normalize_country(country)
-        with self._lock:
+        with self.pool.batch_changes(), self._lock:
             route = self.pool.routes().get(exit_id)
             if route is None or route.country != country:
                 raise ApiError(404, 'exit_not_found',
@@ -433,7 +542,7 @@ class GatewayManager:
         country = _normalize_country(country)
         if type(enable) is not bool:
             raise ApiError(400, 'invalid_enable')
-        with self._lock:
+        with self.pool.batch_changes(), self._lock:
             routes = self.pool.routes()
             if enable:
                 route = routes.get(exit_id)
@@ -555,15 +664,28 @@ def gateway_api_server(port, token, manager):
             match = re.fullmatch(r'/gateways/([A-Za-z]{2})/exits/([^/]+)/swap', self.path)
             if self.command == 'POST' and match is not None:
                 self._read_json()
-                return 200, manager.swap_exit(match.group(1), unquote(match.group(2)))
+                country, exit_id = match.group(1), unquote(match.group(2))
+                if not manager.has_exit(_normalize_country(country), exit_id):
+                    raise ApiError(404, 'exit_not_found',
+                                   {'country': country.upper(), 'exitId': exit_id})
+                return 202, manager.submit_job(
+                    'swap', country.upper(), exit_id,
+                    lambda: manager.swap_exit(country, exit_id))
             match = re.fullmatch(r'/gateways/([A-Za-z]{2})/exits/([^/]+)/enable', self.path)
             if self.command == 'POST' and match is not None:
                 body = self._read_json()
-                if 'enable' not in body:
+                if 'enable' not in body or type(body['enable']) is not bool:
                     raise ApiError(400, 'invalid_enable')
-                return 200, manager.set_exit_enabled(match.group(1),
-                                                     unquote(match.group(2)),
-                                                     body['enable'])
+                country, exit_id = match.group(1), unquote(match.group(2))
+                if not manager.has_exit(_normalize_country(country), exit_id):
+                    raise ApiError(404, 'exit_not_found',
+                                   {'country': country.upper(), 'exitId': exit_id})
+                if not body['enable']:
+                    # Disabling only removes a route; it never probes.
+                    return 200, manager.set_exit_enabled(country, exit_id, False)
+                return 202, manager.submit_job(
+                    'enable', country.upper(), exit_id,
+                    lambda: manager.set_exit_enabled(country, exit_id, True))
             match = re.fullmatch(r'/gateways/([A-Za-z]{2})', self.path)
             if match is not None:
                 if self.command == 'GET':
@@ -576,9 +698,24 @@ def gateway_api_server(port, token, manager):
                 body = self._read_json()
                 if 'country' not in body:
                     raise ApiError(400, 'invalid_country')
-                return 201, manager.create_gateway(
-                    body['country'], body.get('sources', 'both'),
-                    body.get('count', manager.default_count()))
+                # Validate synchronously (fast): a bad request or a duplicate
+                # is answered at once; only the probing work goes async.
+                country = _normalize_country(body['country'])
+                _normalize_sources(body.get('sources', 'both'))
+                _normalize_count(body.get('count', manager.default_count()),
+                                 manager.pool.max_exits_per_country)
+                if manager.has_gateway(country):
+                    raise ApiError(409, 'gateway_exists', {'country': country})
+                return 202, manager.submit_job(
+                    'create', country, None,
+                    lambda: manager.create_gateway(
+                        body['country'], body.get('sources', 'both'),
+                        body.get('count', manager.default_count())))
+            if self.path == '/jobs' and self.command == 'GET':
+                return 200, manager.list_jobs()
+            match = re.fullmatch(r'/jobs/([0-9a-f]{32})', self.path)
+            if match is not None and self.command == 'GET':
+                return 200, manager.get_job(match.group(1))
             if self.path == '/subscription' and self.command == 'GET':
                 return 200, manager.subscription_content()
             return 404, {'error': 'not_found'}
