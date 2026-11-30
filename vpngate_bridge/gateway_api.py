@@ -143,6 +143,7 @@ class GatewayManager:
         self.socks5_path = None if socks5_path is None else Path(socks5_path)
         self._socks5_file_lock = threading.Lock()
         self.subscription_provider = subscription_provider
+        self.source_status = None
         # exit id -> (host, port) of the host-local relay the panel's Xray can dial.
         self.relay_provider = None
         # _lock guards route changes (one activation probe at most), never a
@@ -768,7 +769,10 @@ class GatewayManager:
                     'protocols': protos,
                 })
             countries[country] = rows
-        return {'countries': countries, 'totalServers': total, 'totalCountries': len(countries)}
+        result = {'countries': countries, 'totalServers': total, 'totalCountries': len(countries)}
+        if self.source_status is not None:
+            result['source'] = self.source_status()
+        return result
 
     def subscription_content(self):
         if self.subscription_provider is None:

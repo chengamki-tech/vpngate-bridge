@@ -20,6 +20,7 @@ from pathlib import Path
 
 from .docker_gateway import DockerGateway, GatewayError, _docker
 from .fetcher import fetch
+from .vpngate_list import VPNGateList
 from .gateway_api import (DEFAULT_PORT as GATEWAY_API_PORT,
                           DEFAULT_TOKEN_FILE as GATEWAY_API_TOKEN_FILE,
                           GatewayManager, gateway_api_server, load_or_create_token)
@@ -181,6 +182,7 @@ def serve(args, stop_event):
         proto = Path(__file__).resolve().parent.parent / 'bridge' / 'stats.proto'
         recover_bridges(panel, ledger, args.state_dir, proto)
         blacklist = Blacklist(args.state_dir / 'blacklist.sqlite3')
+        vpngate_list = VPNGateList(args.state_dir / 'vpngate-list.sqlite3', fetch=fetch)
         registry = PortRegistry(args.state_dir / 'ports.sqlite3', args.first_port, args.last_port,
                                 {port for port in (args.stats_port, args.subscription_port) if port})
         # Normal shutdown already removed live gateways through pool.close;
@@ -197,7 +199,7 @@ def serve(args, stop_event):
                           if code.strip()] if args.countries else []
         discover = [code for code in flag_countries if code not in intents]
         ranked = [] if intents and not discover else scan_ranked(
-            filter_countries(fetch(), discover if intents else flag_countries),
+            filter_countries(vpngate_list.get(), discover if intents else flag_countries),
             gateways, os.environ.get('IPAPI_IS_KEY'), blacklist.active(time.time()),
             blacklist=blacklist, stop_event=stop_event)
         if stop_event.is_set():
@@ -222,9 +224,10 @@ def serve(args, stop_event):
             pool = GatewayPool(gateways, registry, os.environ.get('IPAPI_IS_KEY'), args.max_countries, router.publish,
                                max_exits=args.max_exits, max_exits_per_country=args.max_exits_per_country)
             resources.callback(pool.close)
-            manager = GatewayManager(pool, blacklist, fetcher=fetch,
+            manager = GatewayManager(pool, blacklist, fetcher=vpngate_list.get,
                                      socks5_loader=load_socks5_exits if args.socks5_exits is not None else None,
                                      state_path=intent_path, socks5_path=args.socks5_exits)
+            manager.source_status = vpngate_list.status
             manager.restore(intents, stop_event=stop_event)
             # Both sources compete on the same score; the best exits win
             # regardless of kind, up to the total and per-country caps.
@@ -314,8 +317,11 @@ def serve(args, stop_event):
                                     type(exc).__name__)
             healer = Healer(pool, blacklist, args.state_dir / 'health.sqlite3',
                             interval=args.health_interval, failures=args.health_failures,
-                            socks5_loader=load_socks5_exits if args.socks5_exits is not None else None)
+                            socks5_loader=load_socks5_exits if args.socks5_exits is not None else None,
+                            fetcher=vpngate_list.get)
             healer_thread = threading.Thread(target=healer.run, args=(stop_event,), daemon=True)
+            threading.Thread(target=vpngate_list.run, args=(stop_event,), daemon=True,
+                             name='vpngate-list').start()
             try:
                 http_thread.start()
                 if gateway_api_thread is not None:

@@ -49,7 +49,7 @@ class ServiceTests(unittest.TestCase):
         self.gateway.open.side_effect = self.gateway_context
         self.router = self.stack.enter_context(patch('vpngate_bridge.service.GatewayRouter')).return_value
         self.router.countries.return_value = [Country('JP', '172.18.0.1', 31080, 20000, 20001)]
-        self.stack.enter_context(patch('vpngate_bridge.service.fetch', return_value={'JP': [self.candidate]}))
+        self.fetch = self.stack.enter_context(patch('vpngate_bridge.service.fetch', return_value={'JP': [self.candidate]}))
         self.scan = self.stack.enter_context(patch('vpngate_bridge.service.scan_ranked', return_value=[(self.candidate, self.measurement)]))
         self.stack.enter_context(patch('vpngate_bridge.pool.probe', return_value=self.measurement))
         self.runtime = self.stack.enter_context(patch('vpngate_bridge.service.open_bridge', side_effect=self.bridge_context))
@@ -309,6 +309,17 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(scanned, [['us-wa-tukwila-01']])
         loader = self.healer_cls.call_args.kwargs['socks5_loader']
         self.assertEqual(sorted(exit.exit_id for exit in loader()), ['jp-01', 'us-wa-tukwila-01'])
+
+    def test_startup_healer_and_api_share_one_stored_vpngate_list(self):
+        # Each healer replacement and gateway job used to download the whole list again.
+        stop = threading.Event()
+        self.controller.tick.side_effect = lambda: (stop.set() if (self.state / 'access.json').exists() else None) or [self.client]
+        serve(self.args, stop)
+        self.assertEqual(self.fetch.call_count, 1)
+        healer_source = self.healer_cls.call_args.kwargs['fetcher']
+        self.assertEqual(healer_source(), {'JP': [self.candidate]})
+        self.assertEqual(self.fetch.call_count, 1)
+        self.assertTrue((self.state / 'vpngate-list.sqlite3').exists())
 
     def test_negative_exit_limits_are_rejected_before_startup(self):
         for flag in ('--max-exits', '--max-exits-per-country', '--max-countries'):

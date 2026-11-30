@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+### Added
+- **Local VPNGate server list** (`vpngate_bridge.vpngate_list`): the list is refreshed every 5 minutes in the background and kept in `vpngate-list.sqlite3` in the state directory; startup discovery, gateway jobs and the healer read it instead of downloading VPNGate on every call, a restart has a list immediately, and an unreachable source keeps the last good list. `GET /vpngate/servers` reports its health under `source` (`ok` / `stale` / `empty`, age, servers, consecutive failures, last error).
+
 ### Improved
 - **Cross-distro & cross-architecture Linux portability** (`scripts/install.sh`, `scripts/vgb`, `scripts/soak.sh`, `deploy/vpngate-bridge.service`): added support for `apt`, `dnf`/`yum` (EL8/9/10 & Fedora), `pacman`, `zypper`, and `apk`, auto-detection of Python 3.9+, systemd & OpenRC init support, dynamic nginx include directory discovery, explicit `PATH` in the systemd unit, and broader architecture mapping (`x86_64`, `aarch64`/`arm64`, `armv7l`, `ppc64le`, `s390x`, `riscv64`).
 

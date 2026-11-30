@@ -17,6 +17,7 @@ from vpngate_bridge.pool import GatewayPool
 from vpngate_bridge.ports import PortRegistry
 from vpngate_bridge.selection import Blacklist, Measurement
 from vpngate_bridge.socks5 import SocksExit, load_exits
+from vpngate_bridge.vpngate_list import VPNGateList
 
 
 def measurement(exit_ip, speed=1000000):
@@ -503,6 +504,17 @@ class GatewayApiTests(unittest.TestCase):
             'speedBps': 50_000_000,
             'protocols': ['udp', 'tcp'],
         }])
+
+    def test_vpngate_servers_reports_how_fresh_the_stored_list_is(self):
+        servers = VPNGateList(Path(self.tmp.name) / 'vpngate-list.sqlite3',
+                              fetch=lambda: {'JP': list(self.candidates)})
+        self.manager.fetcher, self.manager.source_status = servers.get, servers.status
+        base = self.start_server()
+        status, body = self.request(base, '/vpngate/servers')
+        self.assertEqual(status, 200)
+        source = body['source']
+        self.assertEqual((source['state'], source['servers'], source['countries'], source['consecutiveFailures']),
+                         ('ok', 1, 1, 0))
 
     def test_create_answers_202_and_the_job_reports_completion(self):
         base = self.start_server()
