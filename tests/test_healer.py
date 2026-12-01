@@ -68,7 +68,7 @@ class HealerTests(unittest.TestCase):
                 candidate = Candidate('1.1.1.1', 'JP', 1, 1, 'x')
                 measurement = Measurement('JP', 'JP', '1.0.0.1', False, (100,)*3, 100, 1)
                 healer = Healer(pool, blacklist, Path(directory) / 'health.sqlite',
-                                fetcher=lambda: {'JP': [candidate]}, check=lambda _: False)
+                                fetcher=lambda: {'JP': [candidate]}, check=lambda _: False, recheck_delay=0)
                 with patch('vpngate_bridge.healer.scan', return_value={'JP': (candidate, measurement)}), \
                         patch.object(pool, 'replace', side_effect=failure):
                     healer.tick(now=100)
@@ -83,7 +83,7 @@ class HealerTests(unittest.TestCase):
             blacklist = Blacklist(Path(directory) / 'blacklist.sqlite')
             candidate = Candidate('1.1.1.1', 'JP', 1, 1, 'x')
             result = Measurement('JP', 'JP', '1.0.0.1', False, (100,)*3, 1, 1)
-            healer = Healer(pool, blacklist, Path(directory) / 'health.sqlite', fetcher=lambda: {'JP': [candidate]}, check=lambda _: False)
+            healer = Healer(pool, blacklist, Path(directory) / 'health.sqlite', fetcher=lambda: {'JP': [candidate]}, check=lambda _: False, recheck_delay=0)
             with patch('vpngate_bridge.healer.scan', return_value={'JP': (candidate, result)}) as scanner:
                 healer.tick(now=100)
                 self.assertEqual(pool.events, [])
@@ -101,7 +101,7 @@ class HealerTests(unittest.TestCase):
             candidate = Candidate('1.1.1.1', 'JP', 1, 1, 'x')
             result = Measurement('JP', 'JP', '1.0.0.1', False, (100,)*3, 1, 1)
             healer = Healer(pool, blacklist, Path(directory) / 'health.sqlite',
-                            fetcher=lambda: {'JP': [candidate]}, check=lambda _: False)
+                            fetcher=lambda: {'JP': [candidate]}, check=lambda _: False, recheck_delay=0)
             with patch('vpngate_bridge.healer.scan', return_value={'JP': (candidate, result)}) as scanner:
                 healer.tick(now=100)
                 healer.tick(now=700)
@@ -115,14 +115,15 @@ class HealerTests(unittest.TestCase):
             candidate = Candidate('1.1.1.1', 'JP', 1, 1, 'x')
             result = Measurement('JP', 'JP', '1.0.0.1', False, (100,)*3, 1, 1)
             healer = Healer(pool, blacklist, Path(directory) / 'health.sqlite', failures=1,
-                            fetcher=lambda: {'JP': [candidate]}, check=lambda _: False)
+                            fetcher=lambda: {'JP': [candidate]}, check=lambda _: False, recheck_delay=0)
             with patch('vpngate_bridge.healer.scan', return_value={'JP': (candidate, result)}):
                 healer.tick(now=100)
             self.assertEqual(pool.events, [('remove', 'JP'), ('replace', 'JP')])
 
     def test_invalid_health_settings_are_rejected(self):
         with tempfile.TemporaryDirectory() as directory:
-            for kwargs in ({'failures': 0}, {'interval': 5}, {'failures': True}):
+            for kwargs in ({'failures': 0}, {'interval': 5}, {'failures': True}, {'recheck_delay': -1},
+                           {'recheck_delay': 600}):
                 with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
                     Healer(FakePool(ActiveRoute('JP', '8.8.8.8', '8.8.4.4', '172.18.0.2', 1080, 20000, 20001)),
                            Blacklist(Path(directory) / 'b.sqlite'), Path(directory) / 'h.sqlite', **kwargs)
@@ -134,7 +135,7 @@ class HealerTests(unittest.TestCase):
             outcomes = iter([False, True, False, False])
             candidate = Candidate('1.1.1.1', 'JP', 1, 1, 'x')
             result = Measurement('JP', 'JP', '1.0.0.1', False, (100,)*3, 1, 1)
-            healer = Healer(pool, blacklist, Path(directory) / 'health.sqlite', fetcher=lambda: {'JP': [candidate]}, check=lambda _: next(outcomes))
+            healer = Healer(pool, blacklist, Path(directory) / 'health.sqlite', fetcher=lambda: {'JP': [candidate]}, check=lambda _: next(outcomes), recheck_delay=0)
             with patch('vpngate_bridge.healer.scan', side_effect=[{}, {'JP': (candidate, result)}]):
                 for now in (100, 700, 1300): healer.tick(now=now)
                 self.assertEqual(pool.events, [])
@@ -161,7 +162,7 @@ class HealerTests(unittest.TestCase):
             tacoma = SocksExit('us-wa-tukwila-02', 'US', 'Washington', 'Tacoma', 'proxy2.example.com', 1080, 'user', 'pass', '1.0.0.2')
             portland = SocksExit('us-or-portland-01', 'US', 'Oregon', 'Portland', 'proxy3.example.com', 1080, 'user', 'pass', '1.0.0.3')
             loader = lambda: [tacoma, portland]
-            healer = Healer(pool, blacklist, Path(directory) / 'health.sqlite', check=lambda _: False, socks5_loader=loader)
+            healer = Healer(pool, blacklist, Path(directory) / 'health.sqlite', check=lambda _: False, socks5_loader=loader, recheck_delay=0)
             ranked = [(portland, Measurement('US', 'US', '1.0.0.3', False, (100,)*3, 100, 0)),
                       (tacoma, Measurement('US', 'US', '1.0.0.2', False, (900,)*3, 1, 0))]
             with patch('vpngate_bridge.healer.scan_socks5', return_value=ranked) as scanner:
@@ -182,26 +183,76 @@ class HealerTests(unittest.TestCase):
             c2, c3 = Candidate('1.1.1.1', 'JP', 1, 1, 'x'), Candidate('2.2.2.2', 'JP', 1, 1, 'x')
             m2 = Measurement('JP', 'JP', '1.0.0.1', False, (100,)*3, 100, 1)
             healer = Healer(pool, blacklist, Path(directory) / 'health.sqlite',
-                            fetcher=lambda: {'JP': [c2, c3]}, check=lambda _: False)
+                            fetcher=lambda: {'JP': [c2, c3]}, check=lambda _: False, recheck_delay=0)
             scans = [{'JP': (c2, m2)}, {'JP': (c3, m2)}, {}]
             with patch('vpngate_bridge.healer.scan', side_effect=scans):
                 healer.tick(now=100)   # death 1 brewing: failure 1
                 healer.tick(now=700)   # failure 2 -> remove, replace with c2 (strikes 1, DAY)
                 self.assertEqual(pool.events, [('remove', 'JP'), ('replace', 'JP')])
                 healer.tick(now=1300)  # new route fails once
-                healer.tick(now=1900)  # fails twice but still cooling down from the 700 replacement
-                self.assertEqual(pool.events, [('remove', 'JP'), ('replace', 'JP')])
-                self.assertEqual(pool.routes()['JP'].server_ip, '1.1.1.1')
-                healer.tick(now=2600)  # cooldown over -> remove, replace with c3 (strikes 2, DAY)
+                healer.tick(now=1900)  # fails twice while cooling down: withdrawn now (strikes 2, DAY), no rescan yet
+                self.assertEqual(pool.events, [('remove', 'JP'), ('replace', 'JP'), ('remove', 'JP')])
+                self.assertEqual(pool.routes(), {})
+                healer.tick(now=2600)  # cooldown over -> replace with c3
                 self.assertEqual(pool.events, [('remove', 'JP'), ('replace', 'JP'), ('remove', 'JP'), ('replace', 'JP')])
                 healer.tick(now=3200)
-                healer.tick(now=3800)  # cooling down again
-                self.assertEqual(pool.events, [('remove', 'JP'), ('replace', 'JP'), ('remove', 'JP'), ('replace', 'JP')])
-                healer.tick(now=4500)  # third death in 24h -> WEEK blacklist, no standby left
+                healer.tick(now=3800)  # third death in 24h -> withdrawn, WEEK blacklist, still cooling down
+                self.assertEqual(pool.events, [('remove', 'JP'), ('replace', 'JP'), ('remove', 'JP'), ('replace', 'JP'),
+                                               ('remove', 'JP')])
+                healer.tick(now=4500)  # cooldown over, no standby left
             self.assertEqual(pool.routes(), {})
             self.assertEqual(set(blacklist.active(4500 + 3 * DAY)), {'1.0.0.0/24', '2.2.2.0/24'})
             self.assertNotIn('1.0.0.0/24', blacklist.active(4500 + 8 * DAY))
             self.assertEqual(healer._note_death('JP', 4500 + 9 * DAY), DAY)
+
+    def test_tunnel_up_but_dead_exit_leaves_active_set_in_one_cycle_even_while_cooling_down(self):
+        # Live JP 2026-12-01: OpenVPN said "Initialization Sequence Completed" but SOCKS :1080
+        # timed out (relay errno=107). The exit must stop being advertised, then be replaced.
+        from contextlib import contextmanager
+        from vpngate_bridge.pool import GatewayPool
+        from vpngate_bridge.ports import PortRegistry
+        class Gateways:
+            @contextmanager
+            def open(self, candidate):
+                yield ('172.18.0.2' if candidate.ip == '8.8.8.8' else '172.18.0.3') + ':1080'
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)
+            published = []
+            pool = GatewayPool(Gateways(), PortRegistry(path / 'ports.sqlite', 20000, 20010, set()), None, 1,
+                               lambda routes: published.append(dict(routes)))
+            old = Candidate('8.8.8.8', 'JP', 1, 1, 'x')
+            new = Candidate('1.1.1.1', 'JP', 1, 1, 'x')
+            old_result = Measurement('JP', 'JP', '8.8.4.4', False, (100,)*3, 1, 1)
+            new_result = Measurement('JP', 'JP', '1.0.0.1', False, (100,)*3, 1, 1)
+            checks = []
+            def dead_tunnel(route):
+                checks.append(route.exit_id)
+                return route.server_ip != '8.8.8.8'
+            healer = Healer(pool, Blacklist(path / 'blacklist.sqlite'), path / 'health.sqlite',
+                            fetcher=lambda: {'JP': [new]}, check=dead_tunnel, recheck_delay=0.01)
+            with patch('vpngate_bridge.pool.probe', side_effect=[old_result, new_result]), \
+                    patch('vpngate_bridge.healer.scan', return_value={'JP': (new, new_result)}):
+                pool.replace(old, ())
+                healer._reset(pool.routes()['JP'], now=50)   # slot was just refilled: cooling down
+                healer.tick(now=100)
+                # One cycle: failed, rechecked, failed -> no longer active nor in the subscription.
+                self.assertEqual(checks, ['JP', 'JP'])
+                self.assertEqual(pool.routes(), {})
+                self.assertEqual(published[-1], {})
+                healer.tick(now=50 + 1800)                     # cooldown over -> replaced
+            self.assertEqual(pool.routes()['JP'].server_ip, '1.1.1.1')
+            self.assertEqual(healer._pending(), [])
+
+    def test_a_single_blip_that_passes_the_recheck_is_not_counted(self):
+        with tempfile.TemporaryDirectory() as directory:
+            pool = FakePool(ActiveRoute('JP', '8.8.8.8', '8.8.4.4', '172.18.0.2', 1080, 20000, 20001))
+            outcomes = iter([False, True] * 3)
+            healer = Healer(pool, Blacklist(Path(directory) / 'b.sqlite'), Path(directory) / 'h.sqlite',
+                            fetcher=lambda: {'JP': []}, check=lambda _: next(outcomes), recheck_delay=0.01)
+            for now in (100, 700, 1300):
+                healer.tick(now=now)
+            self.assertEqual(pool.events, [])
+            self.assertEqual(healer._pending(), [])
 
     def test_old_health_schema_migrates_to_exit_ids_and_keeps_rows(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -211,7 +262,7 @@ class HealerTests(unittest.TestCase):
                 db.execute("INSERT INTO health VALUES ('JP', '8.8.8.8', '8.8.4.4', 1, 0)")
             pool = FakePool(ActiveRoute('JP', '8.8.8.8', '8.8.4.4', '172.18.0.2', 1080, 20000, 20001))
             blacklist = Blacklist(Path(directory) / 'blacklist.sqlite')
-            healer = Healer(pool, blacklist, path, fetcher=lambda: {'JP': []}, check=lambda _: False)
+            healer = Healer(pool, blacklist, path, fetcher=lambda: {'JP': []}, check=lambda _: False, recheck_delay=0)
             with sqlite3.connect(path) as db:
                 columns = [row[1] for row in db.execute('PRAGMA table_info(health)')]
                 self.assertIn('exit_id', columns)
@@ -240,7 +291,7 @@ class HealerTests(unittest.TestCase):
             new = Candidate('1.1.1.1', 'JP', 1, 1, 'x')
             old_result = Measurement('JP', 'JP', '8.8.4.4', False, (100,)*3, 1, 1)
             new_result = Measurement('JP', 'JP', '1.0.0.1', False, (100,)*3, 1, 1)
-            healer = Healer(pool, Blacklist(path / 'blacklist.sqlite'), path / 'health.sqlite', fetcher=lambda: {'JP': [new]}, check=lambda _: False)
+            healer = Healer(pool, Blacklist(path / 'blacklist.sqlite'), path / 'health.sqlite', fetcher=lambda: {'JP': [new]}, check=lambda _: False, recheck_delay=0)
             with patch('vpngate_bridge.pool.probe', side_effect=[old_result, new_result]), patch('vpngate_bridge.healer.scan', return_value={'JP': (new, new_result)}):
                 first = pool.replace(old, ())
                 healer.tick(now=100)

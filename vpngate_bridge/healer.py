@@ -35,11 +35,18 @@ def check_route(route):
 
 class Healer:
     def __init__(self, pool, blacklist, state_path, *, fetcher=fetch, check=check_route, socks5_loader=None,
-                 interval=600, failures=2):
+                 interval=600, failures=2, recheck_delay=30):
         # Defaults are the specified policy: check every 10 minutes, replace after two failures.
         if type(interval) is not int or interval < 10 or type(failures) is not int or failures < 1:
             raise ValueError('health interval must be >= 10 seconds and failures >= 1')
+        if type(recheck_delay) not in (int, float) or not 0 <= recheck_delay < interval:
+            raise ValueError('recheck delay must be >= 0 and shorter than the interval')
         self.interval, self.failure_limit = interval, failures
+        # A failed check is repeated once after this many seconds in the same
+        # cycle. Both failing confirms the exit is dead now, so it leaves the
+        # active set (and the subscription) this cycle instead of staying
+        # advertised for another full interval. 0 disables the recheck.
+        self.recheck_delay = recheck_delay
         self.pool, self.blacklist, self.state_path = pool, blacklist, state_path
         self.fetcher, self.check = fetcher, check
         self.socks5_loader = socks5_loader
@@ -59,7 +66,7 @@ class Healer:
                 if column not in columns:
                     db.execute(f'ALTER TABLE health ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0')
 
-    def _observe(self, route, healthy):
+    def _observe(self, route, healthy, confirmed=False):
         with sqlite3.connect(self.state_path) as db:
             db.execute('BEGIN IMMEDIATE')
             row = db.execute('SELECT server, exit_ip, failures, pending, strikes, strike_since, replaced_at '
@@ -72,7 +79,7 @@ class Healer:
             # healthy replacement cycle clears failures, never strikes.
             strikes, strike_since, replaced_at = row[4:] if row is not None else (0, 0, 0)
             if not pending:
-                failures = 0 if healthy else failures + 1
+                failures = 0 if healthy else (max(failures + 1, self.failure_limit) if confirmed else failures + 1)
                 pending = int(failures >= self.failure_limit)
             db.execute('INSERT OR REPLACE INTO health VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
                        (route.exit_id, route.server_ip, route.exit_ip, failures, pending,
@@ -157,23 +164,47 @@ class Healer:
         if now is None:
             now = time.time()
         with self._lock:
+            failed = []
             for route in self.pool.routes().values():
                 healthy = self.check(route)
                 if self._stop_event is not None and self._stop_event.is_set():
                     return
-                self._observe(route, healthy)
+                if healthy:
+                    self._observe(route, True)
+                else:
+                    failed.append(route)
+            if failed and self.recheck_delay:
+                if self._stop_event is not None:
+                    if self._stop_event.wait(self.recheck_delay):
+                        return
+                else:
+                    time.sleep(self.recheck_delay)
+            for route in failed:
+                if not self.recheck_delay:
+                    self._observe(route, False)
+                    continue
+                # An OpenVPN tunnel can report "Initialization Sequence
+                # Completed" yet pass no traffic; only the end-to-end check
+                # sees that. Two failures in a row mean the exit is dead now.
+                healthy = self.check(route)
+                if self._stop_event is not None and self._stop_event.is_set():
+                    return
+                self._observe(route, healthy, confirmed=not healthy)
             candidates = None
             for exit_id, server, exit_ip in self._pending():
                 current = self.pool.routes().get(exit_id)
-                if self._cooling_down(exit_id, now):
-                    continue
                 if current is not None:
                     if (current.server_ip, current.exit_ip) != (server, exit_ip):
                         continue
+                    # A dead exit is withdrawn at once, even while its slot
+                    # is cooling down: the cooldown only delays the rescan,
+                    # it must never keep a dead exit in the subscription.
                     ttl = self._note_death(exit_id, now)
                     self._blacklist_ip(server, 'gateway failed twice', now, ttl)
                     self._blacklist_ip(exit_ip, 'gateway failed twice', now, ttl)
                     self.pool.remove(exit_id, expected=current)
+                if self._cooling_down(exit_id, now):
+                    continue
                 if self._stop_event is not None and self._stop_event.is_set():
                     return
                 blocked = self.blacklist.active(now)
