@@ -33,6 +33,36 @@ class SubscriptionHttpTests(unittest.TestCase):
             thread.join()
             server.server_close()
 
+    def test_panel_subscription_path_matches_sub_id_and_sets_userinfo(self):
+        client = PanelClient(
+            'amki@example.com', 'uuid', 'amki', True,
+            expiry_ms=2000000000123,
+            total_bytes=107374182400,
+            panel_bytes=43600000,
+            panel_up=1234567,
+            panel_down=42365433,
+        )
+        secret = b'x' * 32
+        server = subscription_server(0, secret, lambda: [client], lambda name: f'nodes-for-{name}')
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        url = f'http://127.0.0.1:{server.server_port}/1ya1w8i1dzn0lbt0/amki?flag=shadowrocket'
+        missing_url = f'http://127.0.0.1:{server.server_port}/1ya1w8i1dzn0lbt0/unknown'
+        try:
+            with urllib.request.urlopen(url) as response:
+                self.assertEqual(response.read(), b'nodes-for-amki@example.com')
+                self.assertEqual(
+                    response.headers['Subscription-Userinfo'],
+                    'upload=1234567; download=42365433; total=107374182400; expire=2000000000',
+                )
+            with self.assertRaises(urllib.error.HTTPError) as missing:
+                urllib.request.urlopen(missing_url)
+            self.assertEqual(missing.exception.code, 404)
+        finally:
+            server.shutdown()
+            thread.join()
+            server.server_close()
+
     def test_subscription_userinfo_header_matches_panel_totals(self):
         client = PanelClient(
             'alice', 'uuid', 'sub', True,
@@ -57,6 +87,36 @@ class SubscriptionHttpTests(unittest.TestCase):
                     response.headers['Subscription-Userinfo'],
                     'upload=1234567; download=42365433; total=107374182400; expire=2000000000',
                 )
+        finally:
+            server.shutdown()
+            thread.join()
+            server.server_close()
+
+    def test_panel_subscription_path_matches_sub_id_and_sets_userinfo(self):
+        client = PanelClient(
+            'amki@example.com', 'uuid', 'amki', True,
+            expiry_ms=2000000000123,
+            total_bytes=107374182400,
+            panel_bytes=43600000,
+            panel_up=1234567,
+            panel_down=42365433,
+        )
+        secret = b'x' * 32
+        server = subscription_server(0, secret, lambda: [client], lambda name: f'nodes-for-{name}')
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        url = f'http://127.0.0.1:{server.server_port}/1ya1w8i1dzn0lbt0/amki?flag=shadowrocket'
+        missing_url = f'http://127.0.0.1:{server.server_port}/1ya1w8i1dzn0lbt0/unknown'
+        try:
+            with urllib.request.urlopen(url) as response:
+                self.assertEqual(response.read(), b'nodes-for-amki@example.com')
+                self.assertEqual(
+                    response.headers['Subscription-Userinfo'],
+                    'upload=1234567; download=42365433; total=107374182400; expire=2000000000',
+                )
+            with self.assertRaises(urllib.error.HTTPError) as missing:
+                urllib.request.urlopen(missing_url)
+            self.assertEqual(missing.exception.code, 404)
         finally:
             server.shutdown()
             thread.join()
@@ -89,6 +149,36 @@ class SubscriptionHttpTests(unittest.TestCase):
             thread.join()
             server.server_close()
 
+    def test_panel_subscription_path_matches_sub_id_and_sets_userinfo(self):
+        client = PanelClient(
+            'amki@example.com', 'uuid', 'amki', True,
+            expiry_ms=2000000000123,
+            total_bytes=107374182400,
+            panel_bytes=43600000,
+            panel_up=1234567,
+            panel_down=42365433,
+        )
+        secret = b'x' * 32
+        server = subscription_server(0, secret, lambda: [client], lambda name: f'nodes-for-{name}')
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        url = f'http://127.0.0.1:{server.server_port}/1ya1w8i1dzn0lbt0/amki?flag=shadowrocket'
+        missing_url = f'http://127.0.0.1:{server.server_port}/1ya1w8i1dzn0lbt0/unknown'
+        try:
+            with urllib.request.urlopen(url) as response:
+                self.assertEqual(response.read(), b'nodes-for-amki@example.com')
+                self.assertEqual(
+                    response.headers['Subscription-Userinfo'],
+                    'upload=1234567; download=42365433; total=107374182400; expire=2000000000',
+                )
+            with self.assertRaises(urllib.error.HTTPError) as missing:
+                urllib.request.urlopen(missing_url)
+            self.assertEqual(missing.exception.code, 404)
+        finally:
+            server.shutdown()
+            thread.join()
+            server.server_close()
+
     def test_subscription_userinfo_header_matches_panel_totals(self):
         client = PanelClient(
             'alice', 'uuid', 'sub', True,
@@ -113,6 +203,36 @@ class SubscriptionHttpTests(unittest.TestCase):
                     response.headers['Subscription-Userinfo'],
                     'upload=1234567; download=42365433; total=107374182400; expire=2000000000',
                 )
+        finally:
+            server.shutdown()
+            thread.join()
+            server.server_close()
+
+    def test_panel_subscription_path_matches_sub_id_and_sets_userinfo(self):
+        client = PanelClient(
+            'amki@example.com', 'uuid', 'amki', True,
+            expiry_ms=2000000000123,
+            total_bytes=107374182400,
+            panel_bytes=43600000,
+            panel_up=1234567,
+            panel_down=42365433,
+        )
+        secret = b'x' * 32
+        server = subscription_server(0, secret, lambda: [client], lambda name: f'nodes-for-{name}')
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        url = f'http://127.0.0.1:{server.server_port}/1ya1w8i1dzn0lbt0/amki?flag=shadowrocket'
+        missing_url = f'http://127.0.0.1:{server.server_port}/1ya1w8i1dzn0lbt0/unknown'
+        try:
+            with urllib.request.urlopen(url) as response:
+                self.assertEqual(response.read(), b'nodes-for-amki@example.com')
+                self.assertEqual(
+                    response.headers['Subscription-Userinfo'],
+                    'upload=1234567; download=42365433; total=107374182400; expire=2000000000',
+                )
+            with self.assertRaises(urllib.error.HTTPError) as missing:
+                urllib.request.urlopen(missing_url)
+            self.assertEqual(missing.exception.code, 404)
         finally:
             server.shutdown()
             thread.join()

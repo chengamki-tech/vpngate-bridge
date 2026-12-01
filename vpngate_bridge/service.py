@@ -228,6 +228,66 @@ def serve(args, stop_event):
                                      socks5_loader=load_socks5_exits if args.socks5_exits is not None else None,
                                      state_path=intent_path, socks5_path=args.socks5_exits)
             manager.source_status = vpngate_list.status
+            current, current_lock = {}, threading.RLock()
+
+            def bridge_exits():
+                return list(router.countries())
+
+            def authorize():
+                if stop_event.is_set():
+                    raise RuntimeError('service is stopping')
+                with current_lock:
+                    runtime = current.get('runtime')
+                if runtime is None:
+                    raise AccessRevoked('bridge is reconfiguring')
+                clients = runtime.coordinator.tick()
+                if stop_event.is_set():
+                    runtime.coordinator.revoke()
+                    raise RuntimeError('service is stopping')
+                return clients
+
+            def render(name):
+                with current_lock:
+                    runtime = current.get('runtime')
+                if runtime is None:
+                    raise RuntimeError('bridge is reconfiguring')
+                active = pool.routes()
+                config = dict(runtime.config)
+                config['inbounds'] = [row for row in config['inbounds'] if tag_exit_id(row['tag']) in active]
+                return subscription(config, name, args.hostname)
+
+            def _stop_server(server, thread):
+                if thread is not None and thread.is_alive():
+                    server.shutdown()
+                    thread.join()
+                if server is not None:
+                    server.server_close()
+
+            http = subscription_server(args.subscription_port, secret, authorize, render)
+            http_thread = threading.Thread(target=http.serve_forever, daemon=True)
+            resources.callback(_stop_server, http, http_thread)
+            http_thread.start()
+
+            gateway_api = gateway_api_thread = None
+            if args.gateway_api_port:
+                try:
+                    token = load_or_create_token(args.gateway_api_token_file)
+                    manager.relay_provider = lambda: {
+                        country.code: (country.socks_host, country.socks_port) for country in router.countries()}
+                    manager.subscription_provider = lambda: {
+                        client.email: render(client.email) for client in authorize()}
+                    gateway_api = gateway_api_server(args.gateway_api_port, token, manager)
+                    gateway_api_thread = threading.Thread(target=gateway_api.serve_forever, daemon=True)
+                    resources.callback(_stop_server, gateway_api, gateway_api_thread)
+                    gateway_api_thread.start()
+                    logging.info('gateway management API listening on 127.0.0.1:%d',
+                                 gateway_api.server_port)
+                except (OSError, ValueError) as exc:
+                    # The management API is a control surface, not the data
+                    # plane: a missing token directory must not stop
+                    # subscriptions. The panel simply has nothing to call.
+                    logging.warning('gateway management API unavailable (%s); continuing without it',
+                                    type(exc).__name__)
             # Saved gateways are rebuilt in the background: a country whose
             # candidates all fail can take many minutes and must not hold back
             # the exits (and the admin API) the service already has.
@@ -280,52 +340,6 @@ def serve(args, stop_event):
             # fire a spurious rebuild.
             pool_changed = threading.Event()
             pool.on_change = pool_changed.set
-            current, current_lock = {}, threading.RLock()
-
-            def bridge_exits():
-                return list(router.countries())
-
-            def authorize():
-                if stop_event.is_set():
-                    raise RuntimeError('service is stopping')
-                with current_lock:
-                    runtime = current.get('runtime')
-                if runtime is None:
-                    raise AccessRevoked('bridge is reconfiguring')
-                clients = runtime.coordinator.tick()
-                if stop_event.is_set():
-                    runtime.coordinator.revoke()
-                    raise RuntimeError('service is stopping')
-                return clients
-
-            def render(name):
-                with current_lock:
-                    runtime = current.get('runtime')
-                if runtime is None:
-                    raise RuntimeError('bridge is reconfiguring')
-                active = pool.routes()
-                config = dict(runtime.config)
-                config['inbounds'] = [row for row in config['inbounds'] if tag_exit_id(row['tag']) in active]
-                return subscription(config, name, args.hostname)
-
-            http = subscription_server(args.subscription_port, secret, authorize, render)
-            http_thread = threading.Thread(target=http.serve_forever, daemon=True)
-            gateway_api = gateway_api_thread = None
-            if args.gateway_api_port:
-                try:
-                    token = load_or_create_token(args.gateway_api_token_file)
-                    manager.relay_provider = lambda: {
-                        country.code: (country.socks_host, country.socks_port) for country in router.countries()}
-                    manager.subscription_provider = lambda: {
-                        client.email: render(client.email) for client in authorize()}
-                    gateway_api = gateway_api_server(args.gateway_api_port, token, manager)
-                    gateway_api_thread = threading.Thread(target=gateway_api.serve_forever, daemon=True)
-                except (OSError, ValueError) as exc:
-                    # The management API is a control surface, not the data
-                    # plane: a missing token directory must not stop
-                    # subscriptions. The panel simply has nothing to call.
-                    logging.warning('gateway management API unavailable (%s); continuing without it',
-                                    type(exc).__name__)
             healer = Healer(pool, blacklist, args.state_dir / 'health.sqlite3',
                             interval=args.health_interval, failures=args.health_failures,
                             socks5_loader=load_socks5_exits if args.socks5_exits is not None else None,
@@ -334,11 +348,6 @@ def serve(args, stop_event):
             threading.Thread(target=vpngate_list.run, args=(stop_event,), daemon=True,
                              name='vpngate-list').start()
             try:
-                http_thread.start()
-                if gateway_api_thread is not None:
-                    gateway_api_thread.start()
-                    logging.info('gateway management API listening on 127.0.0.1:%d',
-                                 gateway_api.server_port)
                 healer_thread.start()
                 while not stop_event.is_set():
                     try:
@@ -420,15 +429,6 @@ def serve(args, stop_event):
                 if runtime is not None:
                     runtime.coordinator.revoke()
                 access_path.unlink(missing_ok=True)
-                if http_thread.is_alive():
-                    http.shutdown()
-                    http_thread.join()
-                http.server_close()
-                if gateway_api_thread is not None and gateway_api_thread.is_alive():
-                    gateway_api.shutdown()
-                    gateway_api_thread.join()
-                if gateway_api is not None:
-                    gateway_api.server_close()
                 if healer_thread.is_alive():
                     healer_thread.join()
 

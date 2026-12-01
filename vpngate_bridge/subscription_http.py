@@ -48,20 +48,30 @@ def subscription_server(port, secret, authorize, render):
             self.wfile.write(body)
 
         def do_GET(self):
-            match = re.fullmatch(r'/sub/([0-9a-f]{64})', self.path)
-            if match is None:
+            path = self.path.split('?', 1)[0]
+            token_match = re.fullmatch(r'/sub/([0-9a-f]{64})', path)
+            sub_match = None if token_match is not None else re.fullmatch(r'/[^/]+/([^/]+)', path)
+            if token_match is None and sub_match is None:
                 self.respond(404)
                 return
             try:
                 clients = authorize()
                 selected = None
                 now = int(time.time() * 1000)
-                for client in clients:
-                    token = client_token(secret, client)
-                    if hmac.compare_digest(token, match.group(1)):
-                        if selected is not None:
-                            raise ValueError('duplicate subscription identity')
-                        selected = client
+                if token_match is not None:
+                    for client in clients:
+                        token = client_token(secret, client)
+                        if hmac.compare_digest(token, token_match.group(1)):
+                            if selected is not None:
+                                raise ValueError('duplicate subscription identity')
+                            selected = client
+                else:
+                    sub_id = sub_match.group(1)
+                    for client in clients:
+                        if client.sub_id and hmac.compare_digest(client.sub_id, sub_id):
+                            if selected is not None:
+                                raise ValueError('duplicate subscription identity')
+                            selected = client
                 if selected is None or not selected.authorized(now_ms=now, unreported_bridge_bytes=0):
                     self.respond(404)
                     return
