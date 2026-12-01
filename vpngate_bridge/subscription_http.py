@@ -16,6 +16,15 @@ def client_token(secret, client):
     return hmac.new(secret, message, hashlib.sha256).hexdigest()
 
 
+def subscription_userinfo(client):
+    """Format the Subscription-Userinfo header from a PanelClient's panel totals."""
+    upload = max(0, int(client.panel_up))
+    download = max(0, int(client.panel_down))
+    total = max(0, int(client.total_bytes))
+    expire = max(0, int(client.expiry_ms)) // 1000
+    return f'upload={upload}; download={download}; total={total}; expire={expire}'
+
+
 def subscription_server(port, secret, authorize, render):
     if not isinstance(secret, bytes) or len(secret) < 32:
         raise ValueError('subscription signing key must contain at least 32 bytes')
@@ -25,13 +34,16 @@ def subscription_server(port, secret, authorize, render):
         def log_message(self, *args):
             pass  # Subscription URLs contain bearer credentials.
 
-        def respond(self, status, body=b''):
+        def respond(self, status, body=b'', *, headers=None):
             self.send_response(status)
             self.send_header('Content-Type', 'text/plain; charset=utf-8')
             self.send_header('Content-Length', str(len(body)))
             self.send_header('Cache-Control', 'no-store')
             self.send_header('Referrer-Policy', 'no-referrer')
             self.send_header('X-Content-Type-Options', 'nosniff')
+            if headers:
+                for key, value in headers.items():
+                    self.send_header(key, value)
             self.end_headers()
             self.wfile.write(body)
 
@@ -63,5 +75,5 @@ def subscription_server(port, secret, authorize, render):
             except Exception:
                 self.respond(503)
                 return
-            self.respond(200, body)
+            self.respond(200, body, headers={'Subscription-Userinfo': subscription_userinfo(selected)})
     return ThreadingHTTPServer(('127.0.0.1', port), Handler)
