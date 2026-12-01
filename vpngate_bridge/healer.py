@@ -6,9 +6,11 @@ import threading
 import time
 
 from .fetcher import fetch
+from .longevity import LongevityLedger
 from .probe import ClassificationError, ProbeError, _curl
 from .scanner import scan, scan_socks5
 from .socks5 import vpngate_slot_country
+from .standby import WarmStandbyPool
 
 DAY = 86400
 WEEK = 7 * DAY
@@ -35,7 +37,8 @@ def check_route(route):
 
 class Healer:
     def __init__(self, pool, blacklist, state_path, *, fetcher=fetch, check=check_route, socks5_loader=None,
-                 interval=600, failures=2, recheck_delay=30):
+                 interval=600, failures=2, recheck_delay=30,
+                 light_interval=120, observe_delay=300, standby_per_country=2):
         # Defaults are the specified policy: check every 10 minutes, replace after two failures.
         if type(interval) is not int or interval < 10 or type(failures) is not int or failures < 1:
             raise ValueError('health interval must be >= 10 seconds and failures >= 1')
@@ -47,11 +50,17 @@ class Healer:
         # active set (and the subscription) this cycle instead of staying
         # advertised for another full interval. 0 disables the recheck.
         self.recheck_delay = recheck_delay
+        self.light_interval = light_interval
+        self.observe_delay = observe_delay
         self.pool, self.blacklist, self.state_path = pool, blacklist, state_path
         self.fetcher, self.check = fetcher, check
         self.socks5_loader = socks5_loader
         self._lock = threading.Lock()
         self._stop_event = None
+        self._light_failures = {}
+        self._observing = {}
+        self.ledger = LongevityLedger(self.state_path)
+        self.standby = WarmStandbyPool(max_per_country=standby_per_country)
         with sqlite3.connect(self.state_path) as db:
             db.execute('CREATE TABLE IF NOT EXISTS health (exit_id TEXT PRIMARY KEY, server TEXT NOT NULL, '
                        'exit_ip TEXT NOT NULL, failures INTEGER NOT NULL, pending INTEGER NOT NULL, '
@@ -132,6 +141,17 @@ class Healer:
         return vpngate_slot_country(exit_id) or exit_id.split('-', 1)[0].upper()
 
     def _replace_socks5(self, exit_id, country, dead, blocked, other_exits, now):
+        standby_exit = self.standby.pop_best(country, exclude_exits=other_exits, ledger=self.ledger)
+        if standby_exit is not None:
+            try:
+                route = self.pool.replace(standby_exit, blocked, expected_absent=True, exit_id=exit_id)
+                self._reset(route, now)
+                return
+            except ProbeError as exc:
+                if not isinstance(exc, ClassificationError):
+                    self._blacklist_ip(standby_exit.hint_exit_ip, 'replacement activation failed', now)
+            except ValueError:
+                pass
         if self.socks5_loader is None:
             logging.warning('no SOCKS5 loader configured; exit %s stays down', exit_id)
             return
@@ -145,9 +165,12 @@ class Healer:
                              blacklist=self.blacklist, now=now, stop_event=self._stop_event)
         if self._stop_event is not None and self._stop_event.is_set():
             return
-        # Prefer a standby in the same region as the dead exit, then best score.
-        if dead is not None:
-            ranked.sort(key=lambda item: (item[0].region != dead.region,))
+        # Prefer proven exits (>= 3 alive rounds), then same region as dead exit, then best score.
+        dead_region = dead.region if dead is not None else None
+        ranked.sort(key=lambda item: (
+            not self.ledger.is_proven(item[0].hint_exit_ip, item[0].exit_id, min_rounds=3),
+            dead_region is not None and item[0].region != dead_region,
+        ))
         for exit, _ in ranked:
             try:
                 route = self.pool.replace(exit, blocked, expected_absent=True, exit_id=exit_id)
@@ -170,6 +193,11 @@ class Healer:
                 if self._stop_event is not None and self._stop_event.is_set():
                     return
                 if healthy:
+                    self.ledger.record_check(route.exit_ip, route.exit_id, True,
+                                             kind=getattr(route, 'kind', 'vpngate'),
+                                             country=route.country, now=now,
+                                             region=getattr(route, 'region', ''),
+                                             city=getattr(route, 'city', ''))
                     self._observe(route, True)
                 else:
                     failed.append(route)
@@ -200,8 +228,14 @@ class Healer:
                     # is cooling down: the cooldown only delays the rescan,
                     # it must never keep a dead exit in the subscription.
                     ttl = self._note_death(exit_id, now)
-                    self._blacklist_ip(server, 'gateway failed twice', now, ttl)
-                    self._blacklist_ip(exit_ip, 'gateway failed twice', now, ttl)
+                    self.ledger.record_death(exit_ip, exit_id, now=now)
+                    if getattr(current, 'kind', 'vpngate') == 'socks5':
+                        # SOCKS5 death: only blacklist the single exit_ip for 1 day,
+                        # never the shared proxy server_ip or /24.
+                        self._blacklist_ip(exit_ip, 'gateway failed twice', now, DAY)
+                    else:
+                        self._blacklist_ip(server, 'gateway failed twice', now, ttl)
+                        self._blacklist_ip(exit_ip, 'gateway failed twice', now, ttl)
                     self.pool.remove(exit_id, expected=current)
                 if self._cooling_down(exit_id, now):
                     continue
@@ -230,6 +264,59 @@ class Healer:
                     except ProbeError as exc:
                         if not isinstance(exc, ClassificationError):
                             self.blacklist.add(candidate.ip, 'replacement activation failed', now)
+
+    def light_tick(self, *, now=None):
+        """Lightweight 2-minute heartbeat with observation state before replacement."""
+        if now is None:
+            now = time.time()
+        with self._lock:
+            for route in list(self.pool.routes().values()):
+                if self._stop_event is not None and self._stop_event.is_set():
+                    return
+                exit_id = route.exit_id
+                if exit_id in self._observing:
+                    obs_route, deadline = self._observing[exit_id]
+                    if (obs_route.server_ip, obs_route.exit_ip) != (route.server_ip, route.exit_ip):
+                        self._observing.pop(exit_id, None)
+                    elif now >= deadline:
+                        healthy = self.check(route)
+                        self.ledger.record_check(
+                            route.exit_ip, exit_id, healthy,
+                            kind=getattr(route, 'kind', 'vpngate'),
+                            country=route.country, now=now,
+                            region=getattr(route, 'region', ''),
+                            city=getattr(route, 'city', ''),
+                        )
+                        self._observing.pop(exit_id, None)
+                        if healthy:
+                            self._light_failures[exit_id] = 0
+                            self._observe(route, True)
+                        else:
+                            self._observe(route, False, confirmed=True)
+                    continue
+
+                healthy = self.check(route)
+                self.ledger.record_check(
+                    route.exit_ip, exit_id, healthy,
+                    kind=getattr(route, 'kind', 'vpngate'),
+                    country=route.country, now=now,
+                    region=getattr(route, 'region', ''),
+                    city=getattr(route, 'city', ''),
+                )
+                if healthy:
+                    self._light_failures[exit_id] = 0
+                else:
+                    count = self._light_failures.get(exit_id, 0) + 1
+                    self._light_failures[exit_id] = count
+                    if count >= 2:
+                        # 2 consecutive light failures -> trigger full check
+                        full_healthy = self.check(route)
+                        if full_healthy:
+                            self._light_failures[exit_id] = 0
+                        elif self.observe_delay > 0:
+                            self._observing[exit_id] = (route, now + self.observe_delay)
+                        else:
+                            self._observe(route, False, confirmed=True)
 
     def run(self, stop_event):
         self._stop_event = stop_event
