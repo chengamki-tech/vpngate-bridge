@@ -28,9 +28,13 @@ class LongevityLedger:
                 'region TEXT NOT NULL DEFAULT \'\', '
                 'city TEXT NOT NULL DEFAULT \'\', '
                 'asn TEXT NOT NULL DEFAULT \'\', '
+                'missed_rounds INTEGER NOT NULL DEFAULT 0, '
                 'PRIMARY KEY (exit_ip, proxy_client)'
                 ')'
             )
+            cols = {row[1] for row in db.execute('PRAGMA table_info(longevity)').fetchall()}
+            if 'missed_rounds' not in cols:
+                db.execute('ALTER TABLE longevity ADD COLUMN missed_rounds INTEGER NOT NULL DEFAULT 0')
 
     def record_alive(self, exit_ip, proxy_client, *, kind='vpngate', country='',
                      now=None, region='', city='', asn='', increment_round=True):
@@ -59,7 +63,7 @@ class LongevityLedger:
                 first_seen, alive_rounds, old_region, old_city, old_asn = row
                 db.execute(
                     'UPDATE longevity SET kind = ?, country = ?, first_seen = ?, last_seen = ?, '
-                    'alive_rounds = ?, region = ?, city = ?, asn = ? '
+                    'alive_rounds = ?, region = ?, city = ?, asn = ?, missed_rounds = 0 '
                     'WHERE exit_ip = ? AND proxy_client = ?',
                     (kind, country or '', min(first_seen, ts), max(ts, 0),
                      alive_rounds + inc, region or old_region, city or old_city,
@@ -144,6 +148,28 @@ class LongevityLedger:
         """Return True when (exit_ip, proxy_client) has >= min_rounds alive rounds."""
         row = self.get(exit_ip, proxy_client)
         return row is not None and row['alive_rounds'] >= min_rounds
+
+    def record_missed_round(self, seen_keys, *, kind='socks5', country=''):
+        """Increment missed_rounds for entries of kind/country absent from seen_keys."""
+        seen = set(seen_keys)
+        with sqlite3.connect(self.state_path) as db:
+            db.execute('BEGIN IMMEDIATE')
+            query = 'SELECT exit_ip, proxy_client, missed_rounds FROM longevity WHERE kind = ?'
+            params = [kind]
+            if country:
+                query += ' AND country = ?'
+                params.append(country)
+            for exit_ip, proxy_client, missed in db.execute(query, params).fetchall():
+                if (exit_ip, proxy_client) not in seen:
+                    db.execute(
+                        'UPDATE longevity SET missed_rounds = ? WHERE exit_ip = ? AND proxy_client = ?',
+                        (missed + 1, exit_ip, proxy_client),
+                    )
+
+    def is_stale_cold_candidate(self, exit_ip, proxy_client, *, max_missed=3):
+        """Return True when a cold candidate missed >= max_missed consecutive restock rounds."""
+        row = self.get(exit_ip, proxy_client)
+        return row is not None and row.get('missed_rounds', 0) >= max_missed
 
     def active_entries(self, *, now=None, max_age=ARCHIVE_AGE):
         """Return non-archived ledger entries seen within max_age seconds."""

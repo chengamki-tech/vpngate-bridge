@@ -162,7 +162,8 @@ class Healer:
             logging.exception('SOCKS5 exit reload failed for %s', exit_id)
             return
         ranked = scan_socks5(exits, self.pool.api_key, blocked, exclude_exits=other_exits,
-                             blacklist=self.blacklist, now=now, stop_event=self._stop_event)
+                             blacklist=self.blacklist, now=now, stop_event=self._stop_event,
+                             ledger=self.ledger)
         if self._stop_event is not None and self._stop_event.is_set():
             return
         # Prefer proven exits (>= 3 alive rounds), then same region as dead exit, then best score.

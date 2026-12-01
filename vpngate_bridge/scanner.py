@@ -9,7 +9,7 @@ from dataclasses import replace
 
 from .docker_gateway import DirectGateway
 from .probe import ClassificationError, ExitRejected, ProbeError, probe
-from .selection import choose, score
+from .selection import choose, score, score_with_longevity
 
 _PROTO_RE = re.compile(r'(?im)^\s*proto\s+(udp|tcp(?:-client)?)\b')
 _REMOTE_RE = re.compile(r'(?im)^\s*remote\s+(\S+)\s+(\d+)\b')
@@ -206,8 +206,9 @@ def scan_ranked(grouped, gateways, api_key, blocked, *, exclude_exits=(), blackl
     return _finalise(pairs, source_ips, networks, stop_event=stop_event)
 
 
-def scan_socks5(exits, api_key, blocked, *, exclude_exits=(), blacklist=None, now=None, stop_event=None):
-    """Probe static SOCKS5 exits; uptime is always zero because no feed reports it."""
+def scan_socks5(exits, api_key, blocked, *, exclude_exits=(), blacklist=None, now=None,
+                stop_event=None, ledger=None, require_proven=False, min_rounds=3):
+    """Probe static SOCKS5 exits; rank with longevity ledger when provided."""
     if now is None:
         now = time.time()
     blocked = set(blocked)
@@ -235,6 +236,8 @@ def scan_socks5(exits, api_key, blocked, *, exclude_exits=(), blacklist=None, no
             address = ipaddress.ip_address(exit.hint_exit_ip)
             if any(address in network for network in networks):
                 continue
+            if ledger is not None and ledger.is_stale_cold_candidate(exit.hint_exit_ip, exit.exit_id):
+                continue
         try:
             with gateway.open(exit) as proxy:
                 kwargs = {'proxy_auth': (exit.username, exit.password)}
@@ -257,7 +260,23 @@ def scan_socks5(exits, api_key, blocked, *, exclude_exits=(), blacklist=None, no
             continue
         if result.exit_ip in excluded:
             continue
+        if ledger is not None:
+            ledger.record_alive(
+                result.exit_ip, exit.exit_id, kind='socks5', country=exit.country,
+                now=now, region=getattr(exit, 'region', ''), city=getattr(exit, 'city', ''),
+                increment_round=True,
+            )
+            if require_proven and not ledger.is_proven(result.exit_ip, exit.exit_id, min_rounds=min_rounds):
+                continue
         pairs.append((exit, result))
         source_ips[id(result)] = exit.hint_exit_ip or result.exit_ip
     # A later failure invalidates earlier results from the same exit subnet too.
-    return _finalise(pairs, source_ips, networks, stop_event=stop_event)
+    kept = _finalise(pairs, source_ips, networks, stop_event=stop_event)
+    if ledger is not None:
+        kept.sort(key=lambda item: (
+            -(score_with_longevity(item[1], ledger.get(item[1].exit_ip, item[0].exit_id), now=now) or 0.0),
+            sum(item[1].latencies_ms) / 3,
+            item[1].expected_country,
+            item[1].exit_ip,
+        ))
+    return kept
