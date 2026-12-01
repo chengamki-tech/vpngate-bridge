@@ -16,6 +16,18 @@ class PanelError(Exception):
     """The panel response cannot be trusted for authorization."""
 
 
+# A panel inbound the gateway feature owns: remark gw-in-<lower-case country>.
+# The bridge tolerates these enabled (they route through gateway balancers);
+# any other enabled inbound still stops bridge accounting.
+GATEWAY_INBOUND_REMARK_PREFIX = 'gw-in-'
+
+
+def is_gateway_inbound(row):
+    """True when an inbound list row is a panel-owned gateway inbound."""
+    return (isinstance(row, dict) and isinstance(row.get('remark'), str)
+            and row['remark'].startswith(GATEWAY_INBOUND_REMARK_PREFIX))
+
+
 @dataclass(frozen=True)
 class PanelClient:
     email: str

@@ -40,6 +40,17 @@ class SetupPanelTests(unittest.TestCase):
             setup_panel.ensure_inbound(panel)
         self.assertEqual(panel.added, [])
 
+    def test_allows_enabled_gateway_inbound(self):
+        panel = FakePanel([{'id': 1, 'remark': 'vpngate-bridge', 'enable': False, 'port': 23456},
+                           {'id': 2, 'remark': 'gw-in-us', 'enable': True, 'port': 30000}])
+        self.assertEqual(setup_panel.ensure_inbound(panel), (1, False))
+        self.assertEqual(panel.added, [])
+
+    def test_creates_management_inbound_when_only_gateway_inbound_enabled(self):
+        panel = FakePanel([{'id': 2, 'remark': 'gw-in-us', 'enable': True, 'port': 30000}])
+        self.assertEqual(setup_panel.ensure_inbound(panel), (9, True))
+        self.assertEqual(panel.added, [('vpngate-bridge', 23456)])
+
     def test_lists_client_states(self):
         now = 1_000_000
         clients = [PanelClient('a', 'u1', 's', True, 0, 0, 5),

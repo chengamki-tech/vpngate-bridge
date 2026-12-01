@@ -298,11 +298,18 @@ class GatewayRouter:
         self._routes.clear()
         for server in self._servers.values():
             server.close()
-            await server.wait_closed()
+        # Cancel the relay tasks first: on Python 3.12 server.wait_closed()
+        # waits until every active connection is dropped, so awaiting it
+        # before cancelling the relays deadlocks whenever a client is
+        # connected (on 3.11 it returned at once, which hid the ordering).
+        # The relays close their writers in their finally blocks, so after
+        # the gather the servers have no active connections left.
         tasks = asyncio.all_tasks(self._loop) - {asyncio.current_task()}
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+        for server in self._servers.values():
+            await server.wait_closed()
 
     def close(self):
         with self._lock:

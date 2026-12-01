@@ -11,7 +11,7 @@ import os
 import sys
 import time
 
-from .panel import Panel, PanelError
+from .panel import Panel, PanelError, is_gateway_inbound
 
 INBOUND_REMARK = 'vpngate-bridge'
 GIB = 1024 ** 3
@@ -33,7 +33,8 @@ def _free_port(inbounds, preferred=23456):
 def ensure_inbound(panel):
     """Return the management inbound id; refuse panels with live inbounds."""
     inbounds = panel.inbounds()
-    enabled = [row['remark'] or str(row['id']) for row in inbounds if row['enable']]
+    enabled = [row['remark'] or str(row['id']) for row in inbounds
+               if row['enable'] and not is_gateway_inbound(row)]
     if enabled:
         raise RuntimeError('bridge-only panel required: disable these 3x-ui inbounds first: '
                            + ', '.join(enabled))

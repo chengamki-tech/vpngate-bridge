@@ -16,8 +16,14 @@ class CounterLedger:
         with sqlite3.connect(self.path) as db:
             db.execute('CREATE TABLE IF NOT EXISTS meter_state (id INTEGER PRIMARY KEY CHECK(id=1), epoch TEXT NOT NULL, clean INTEGER NOT NULL, certain INTEGER NOT NULL, valid INTEGER NOT NULL, sampled INTEGER NOT NULL)')
             db.execute('CREATE TABLE IF NOT EXISTS meter_users (name TEXT PRIMARY KEY, active INTEGER NOT NULL, raw_up INTEGER NOT NULL, raw_down INTEGER NOT NULL, total_up INTEGER NOT NULL, total_down INTEGER NOT NULL)')
-            db.execute('CREATE TABLE IF NOT EXISTS meter_panel (name TEXT PRIMARY KEY, base_up INTEGER NOT NULL, base_down INTEGER NOT NULL, pushed_up INTEGER NOT NULL, pushed_down INTEGER NOT NULL, pushed_at INTEGER NOT NULL)')
+            db.execute('CREATE TABLE IF NOT EXISTS meter_panel (name TEXT PRIMARY KEY, base_up INTEGER NOT NULL, base_down INTEGER NOT NULL, pushed_up INTEGER NOT NULL, pushed_down INTEGER NOT NULL, pushed_at INTEGER NOT NULL, ledger_up INTEGER NOT NULL DEFAULT 0, ledger_down INTEGER NOT NULL DEFAULT 0)')
             db.execute('CREATE TABLE IF NOT EXISTS meter_audit (id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, epoch TEXT NOT NULL, action TEXT NOT NULL, reason TEXT NOT NULL, sampled INTEGER NOT NULL, totals TEXT NOT NULL)')
+            # meter_panel gained ledger_up/ledger_down (the ledger totals at
+            # the last push) after the gateway merge; migrate older databases.
+            panel_cols = {row[1] for row in db.execute('PRAGMA table_info(meter_panel)')}
+            for col in ('ledger_up', 'ledger_down'):
+                if col not in panel_cols:
+                    db.execute(f'ALTER TABLE meter_panel ADD COLUMN {col} INTEGER NOT NULL DEFAULT 0')
 
     def begin(self, epoch, users):
         try:
@@ -173,26 +179,33 @@ class CounterLedger:
 
     def panel_state(self, names):
         """Per client: the ledger totals at the last panel reset (base) and the
-        relative usage last verified on the panel (pushed) with its time."""
+        relative usage last verified on the panel (pushed) with its time, plus
+        the ledger totals at the last push (ledger) for the gateway merge."""
         with sqlite3.connect(self.path) as db:
-            rows = {name: (bu, bd, pu, pd, at) for name, bu, bd, pu, pd, at in db.execute(
-                'SELECT name, base_up, base_down, pushed_up, pushed_down, pushed_at FROM meter_panel')}
-        return {name: rows.get(name, (0, 0, 0, 0, 0)) for name in names}
+            rows = {name: (bu, bd, pu, pd, at, lu, ld) for name, bu, bd, pu, pd, at, lu, ld in db.execute(
+                'SELECT name, base_up, base_down, pushed_up, pushed_down, pushed_at, ledger_up, ledger_down FROM meter_panel')}
+        return {name: rows.get(name, (0, 0, 0, 0, 0, 0, 0)) for name in names}
 
     def rebase(self, name, totals, reason, *, now):
         """An operator reset the client's panel traffic: count from these totals."""
         with sqlite3.connect(self.path) as db:
             db.execute('BEGIN IMMEDIATE')
-            db.execute('INSERT INTO meter_panel VALUES (?, ?, ?, 0, 0, ?) ON CONFLICT(name) DO UPDATE SET '
+            db.execute('INSERT INTO meter_panel VALUES (?, ?, ?, 0, 0, ?, ?, ?) ON CONFLICT(name) DO UPDATE SET '
                        'base_up=excluded.base_up, base_down=excluded.base_down, pushed_up=0, pushed_down=0, '
-                       'pushed_at=excluded.pushed_at', (name, totals[0], totals[1], now))
+                       'pushed_at=excluded.pushed_at, ledger_up=excluded.ledger_up, '
+                       'ledger_down=excluded.ledger_down', (name, totals[0], totals[1], now, totals[0], totals[1]))
             db.execute('INSERT INTO meter_audit (at, epoch, action, reason, sampled, totals) VALUES (?, ?, ?, ?, ?, ?)',
                        (now, '', 'panel-reset', reason, now, json.dumps({name: list(totals)})))
 
-    def mark_pushed(self, relative, *, now):
+    def mark_pushed(self, relative, ledger, *, now):
+        """Record a verified push: the relative totals sent to the panel, and
+        the ledger totals at push time so the next gateway merge can tell
+        ledger growth since this push apart from panel growth."""
         with sqlite3.connect(self.path) as db:
             db.execute('BEGIN IMMEDIATE')
             for name, (up, down) in relative.items():
-                db.execute('INSERT INTO meter_panel VALUES (?, 0, 0, ?, ?, ?) ON CONFLICT(name) DO UPDATE SET '
+                lu, ld = ledger[name]
+                db.execute('INSERT INTO meter_panel VALUES (?, 0, 0, ?, ?, ?, ?, ?) ON CONFLICT(name) DO UPDATE SET '
                            'pushed_up=excluded.pushed_up, pushed_down=excluded.pushed_down, '
-                           'pushed_at=excluded.pushed_at', (name, up, down, now))
+                           'pushed_at=excluded.pushed_at, ledger_up=excluded.ledger_up, '
+                           'ledger_down=excluded.ledger_down', (name, up, down, now, lu, ld))

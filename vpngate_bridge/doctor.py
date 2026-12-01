@@ -13,7 +13,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from .panel import Panel, PanelError
+from .panel import Panel, PanelError, is_gateway_inbound
 
 
 def _run(*command, timeout=20):
@@ -105,11 +105,15 @@ def check_panel(_args):
         inbounds, clients = panel.inbounds(), panel.clients()
     except PanelError as exc:
         raise RuntimeError(str(exc)) from None
-    enabled = [row['remark'] or str(row['id']) for row in inbounds if row['enable']]
+    enabled = [row['remark'] or str(row['id']) for row in inbounds
+               if row['enable'] and not is_gateway_inbound(row)]
     if enabled:
         raise RuntimeError('disable these 3x-ui inbounds (bridge-only panel): ' + ', '.join(enabled))
     if not clients:
         return 'reachable, but no client yet (vgb add-user NAME)'
+    gateway = [row for row in inbounds if row['enable'] and is_gateway_inbound(row)]
+    if gateway:
+        return f'{len(clients)} client(s), {len(gateway)} gateway inbound(s) enabled'
     return f'{len(clients)} client(s), all inbounds disabled'
 
 
