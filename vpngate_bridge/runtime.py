@@ -172,7 +172,24 @@ def recover_bridges(panel, ledger, state_dir, proto_path):
                 _remove_owned(name, 'org.vpngate-bridge.bridge')
                 _cleanup_run(run_dir, manifest_path)
                 continue
-            ledger.close(run_id, counters, quiesced=True)
+            try:
+                ledger.close(run_id, counters, quiesced=True)
+            except MeterError as exc:
+                pending = ledger.pending()
+                if pending is not None and pending['epoch'] == run_id:
+                    # This run's epoch is the open one: its accounting cannot be
+                    # trusted, so the service keeps refusing to start.
+                    raise
+                # A leftover run whose epoch the meter has long replaced (its
+                # container is gone): nothing can be recorded for it, and it must
+                # not stop the whole service from starting.
+                logging.warning(
+                    'bridge recovery %s: its meter epoch was already superseded (%s); '
+                    'discarding the leftover run', run_id, exc,
+                )
+                _remove_owned(name, 'org.vpngate-bridge.bridge')
+                _cleanup_run(run_dir, manifest_path)
+                continue
         sync_final_usage(panel, ledger, value['source_guid'], run_id, value['identities'])
         _remove_owned(name, 'org.vpngate-bridge.bridge')
         _cleanup_run(run_dir, manifest_path)

@@ -195,3 +195,36 @@ class RecoveryTests(unittest.TestCase):
         self.assertFalse(self.run_dir.exists())
         self.assertFalse(self.manifest.exists())
         fresh_ledger.begin(str(uuid.uuid4()), ['alice'])
+
+    def test_leftover_run_whose_epoch_was_superseded_does_not_stop_the_service(self):
+        # Regression: a manifest and final snapshot left by an old run, while the meter
+        # already closed that epoch and moved on, made ledger.close() raise outside
+        # the fallback and stopped the whole service at startup.
+        other = str(uuid.uuid4())
+        later = CounterLedger(self.root / 'later-meter.sqlite')
+        later.begin(other, ['alice'])
+        later.record(other, {'alice': (1, 2)}, now=100)
+        later.close(other, {'alice': (3, 4)}, quiesced=True)
+        with patch('vpngate_bridge.runtime._docker', return_value=''), \
+                patch('vpngate_bridge.runtime._remove_owned') as remove, \
+                patch('vpngate_bridge.runtime.sync_final_usage') as sync, \
+                self.assertLogs(level='WARNING') as logs:
+            recover_bridges(self.panel, later, self.root, self.proto)
+        self.assertTrue(any('already superseded' in line for line in logs.output))
+        sync.assert_not_called()
+        remove.assert_called_once_with(CONTAINER, 'org.vpngate-bridge.bridge')
+        self.assertFalse(self.run_dir.exists())
+        self.assertFalse(self.manifest.exists())
+        later.begin(str(uuid.uuid4()), ['alice'])  # the meter is still usable
+
+    def test_open_epoch_that_cannot_be_closed_still_stops_the_service(self):
+        # The fallback must not hide a real accounting problem: the open epoch's own
+        # final snapshot being refused still raises.
+        self.write_final()
+        with patch('vpngate_bridge.runtime._docker', return_value=''), \
+                patch.object(self.ledger, 'close', side_effect=MeterError('invalid or uncertain meter epoch')), \
+                patch('vpngate_bridge.runtime._remove_owned') as remove:
+            with self.assertRaises(MeterError):
+                recover_bridges(self.panel, self.ledger, self.root, self.proto)
+        remove.assert_not_called()
+        self.assertTrue(self.manifest.exists())
